@@ -1,12 +1,19 @@
 """FastAPI dependencies shared by API endpoints."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Annotated
 
 from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from app.core.errors import ApiError
 from app.db.session import Database
+from app.security.permissions import Permission
+from app.security.principal import Principal
+from app.security.rate_limit import SlidingWindowRateLimiter
+from app.security.tokens import AccessTokenClaims, ExpiredTokenError, TokenError
+from app.services.auth import AuthService
 
 
 def get_database(request: Request) -> Database:
@@ -32,3 +39,112 @@ def get_db_session(
 
 
 DbSession = Annotated[Session, Depends(get_db_session)]
+
+
+# --- Authentication ---------------------------------------------------------------
+
+# auto_error=False: a missing or non-Bearer Authorization header is answered
+# by get_current_principal with our own 401 body, not FastAPI's default.
+bearer_scheme = HTTPBearer(auto_error=False, description="Access token from /auth/login.")
+
+
+def get_auth_service(request: Request) -> AuthService:
+    auth: AuthService | None = getattr(request.app.state, "auth", None)
+    if auth is None:
+        # No AEGIS_JWT_SECRET_KEY configured: fail closed.
+        raise ApiError(503, "Authentication is not configured.", code="auth_not_configured")
+    return auth
+
+
+Auth = Annotated[AuthService, Depends(get_auth_service)]
+
+
+def _unauthorized(code: str, message: str, *, invalid_token: bool) -> ApiError:
+    challenge = 'Bearer error="invalid_token"' if invalid_token else "Bearer"
+    return ApiError(401, message, code=code, headers={"WWW-Authenticate": challenge})
+
+
+def get_access_token_claims(
+    auth: Auth,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+) -> AccessTokenClaims:
+    """Verify the bearer token. Needs no database, so invalid tokens are
+    rejected before a connection is taken from the pool."""
+    if credentials is None:
+        raise _unauthorized("not_authenticated", "Authentication required.", invalid_token=False)
+    try:
+        return auth.tokens.verify(credentials.credentials)
+    except ExpiredTokenError:
+        raise _unauthorized("token_expired", "The access token has expired.", invalid_token=True) from None
+    except TokenError:
+        raise _unauthorized("invalid_token", "The access token is invalid.", invalid_token=True) from None
+
+
+def get_current_principal(
+    claims: Annotated[AccessTokenClaims, Depends(get_access_token_claims)],
+    auth: Auth,
+    session: DbSession,
+) -> Principal:
+    """The authenticated caller, with roles and permissions fresh from PostgreSQL.
+
+    401 if the token is missing, invalid or expired, or if the account no
+    longer exists, is disabled, or revoked the token. Every invalid token
+    gets the same message, so a client learns nothing about why.
+    """
+    principal = auth.load_principal(session, claims.user_id, claims.issued_at)
+    if principal is None:
+        raise _unauthorized("invalid_token", "The access token is invalid.", invalid_token=True)
+    return principal
+
+
+CurrentPrincipal = Annotated[Principal, Depends(get_current_principal)]
+
+
+def require_permissions(*required: Permission) -> Callable[..., Principal]:
+    """A dependency that admits only callers holding every listed permission.
+
+    Endpoints check permissions, never role names, so roles stay data that
+    administrators can change. The response does not say which permission
+    is missing.
+
+        @router.get("/users")
+        def list_users(principal: Annotated[Principal, Depends(require_permissions(Permission.USERS_READ))]): ...
+    """
+    if not required:
+        raise ValueError("require_permissions needs at least one permission")
+
+    def check(principal: CurrentPrincipal) -> Principal:
+        if principal.missing(*required):
+            raise ApiError(
+                403, "You do not have permission to perform this action.", code="forbidden"
+            )
+        return principal
+
+    return check
+
+
+# --- Rate limiting ----------------------------------------------------------------
+
+
+def get_auth_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
+    return request.app.state.auth_rate_limiter
+
+
+def rate_limited(scope: str) -> Callable[..., None]:
+    """A dependency limiting each client IP to the configured auth rate for ``scope``."""
+
+    def check(
+        request: Request,
+        limiter: Annotated[SlidingWindowRateLimiter, Depends(get_auth_rate_limiter)],
+    ) -> None:
+        client = request.client.host if request.client else "unknown"
+        result = limiter.hit(f"{scope}:{client}")
+        if not result.allowed:
+            raise ApiError(
+                429,
+                "Too many requests. Try again later.",
+                code="rate_limited",
+                headers={"Retry-After": str(result.retry_after_seconds)},
+            )
+
+    return check

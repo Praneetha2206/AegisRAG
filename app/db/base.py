@@ -51,6 +51,7 @@ class UUIDPrimaryKeyMixin:
 
     id: Mapped[uuid.UUID] = mapped_column(
         primary_key=True,
+        sort_order=-100,  # first column in CREATE TABLE
         default=uuid.uuid4,
         server_default=text("gen_random_uuid()"),
     )
@@ -59,7 +60,7 @@ class UUIDPrimaryKeyMixin:
 class CreatedAtMixin:
     """``created_at``, set by the database when the row is inserted."""
 
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now(), sort_order=100)
 
 
 class TimestampMixin(CreatedAtMixin):
@@ -72,4 +73,5 @@ class TimestampMixin(CreatedAtMixin):
     updated_at: Mapped[datetime] = mapped_column(
         server_default=func.now(),
         onupdate=func.now(),
+        sort_order=101,
     )

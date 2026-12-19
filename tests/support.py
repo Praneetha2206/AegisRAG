@@ -6,10 +6,13 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from alembic.config import Config
 from dotenv import dotenv_values
 from fastapi import FastAPI
+from sqlalchemy import Engine, insert, select, text
 
 from app.core.config import PROJECT_ROOT, Settings, parse_database_url
+from app.db.models import PermissionRecord, Role, RolePermission
 
 SettingsFactory = Callable[..., Settings]
 
@@ -101,3 +104,46 @@ def require_safe_test_database_url(raw_url: str) -> str:
                 f"{TEST_DATABASE_URL_VARIABLE} must not point at the application database"
             )
     return raw_url
+
+
+def alembic_config(database_url: str) -> Config:
+    """Alembic configuration for an explicit (test) database URL.
+
+    Settings and .env are not used, and Alembic does not reconfigure
+    logging, so pytest's log capture keeps working.
+    """
+    config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    config.attributes["database_url"] = database_url
+    config.attributes["configure_logger"] = False
+    return config
+
+
+# Identity tables are reset to a snapshot of the seed data taken right after
+# a fresh migration, so tests always see what the migration really produced
+# (not a copy rebuilt from app.security.permissions, which would hide drift).
+SEED_TABLES = (PermissionRecord.__table__, Role.__table__, RolePermission.__table__)
+PER_TEST_TABLES = ("users", "user_roles", "refresh_tokens")
+
+SeedSnapshot = dict[str, list[dict[str, object]]]
+
+
+def snapshot_seed_data(engine: Engine) -> SeedSnapshot:
+    with engine.connect() as connection:
+        return {
+            table.name: [dict(row) for row in connection.execute(select(table)).mappings()]
+            for table in SEED_TABLES
+        }
+
+
+def reset_identity_data(engine: Engine, seed: SeedSnapshot) -> None:
+    """Remove all per-test identity data and restore the seed snapshot.
+
+    Rows keep their original IDs and timestamps, so the result is identical
+    to the database right after ``alembic upgrade head``.
+    """
+    names = ", ".join([*PER_TEST_TABLES, *(table.name for table in SEED_TABLES)])
+    with engine.begin() as connection:
+        connection.execute(text(f"TRUNCATE {names} CASCADE"))
+        for table in SEED_TABLES:  # parents first
+            if seed[table.name]:
+                connection.execute(insert(table), seed[table.name])

@@ -14,17 +14,23 @@ from collections.abc import AsyncIterator, Iterator
 
 import httpx
 import pytest
+from alembic import command
 from fastapi import FastAPI
+from sqlalchemy import create_engine
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, parse_database_url
 from app.db.session import Database
 from app.main import create_app
 from tests.support import (
     TEST_DATABASE_URL_VARIABLE,
     SettingsFactory,
+    alembic_config,
     client_for,
     isolate_settings_from_local_env,
     load_test_database_url,
+    SeedSnapshot,
+    reset_identity_data,
+    snapshot_seed_data,
 )
 
 try:
@@ -99,6 +105,47 @@ def postgres_settings(make_settings: SettingsFactory, test_database_url: str) ->
 
 @pytest.fixture
 def database(postgres_settings: Settings) -> Iterator[Database]:
+    """A Database for the test database, whatever its schema state."""
     db = Database.from_settings(postgres_settings)
     yield db
     db.dispose()
+
+
+@pytest.fixture(scope="session")
+def migrated_test_database() -> str:
+    """Rebuild the test database from an empty schema, once per session."""
+    if TEST_DATABASE_URL is None:  # pragma: no cover - such tests are skipped
+        pytest.skip(f"{TEST_DATABASE_URL_VARIABLE} is not set")
+    config = alembic_config(TEST_DATABASE_URL)
+    command.downgrade(config, "base")
+    command.upgrade(config, "head")
+    return TEST_DATABASE_URL
+
+
+@pytest.fixture(scope="session")
+def seed_snapshot(migrated_test_database: str) -> SeedSnapshot:
+    """The seed data exactly as the migrations created it."""
+    engine = create_engine(parse_database_url(migrated_test_database))
+    try:
+        return snapshot_seed_data(engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def app_database(
+    migrated_test_database: str, seed_snapshot: SeedSnapshot, postgres_settings: Settings
+) -> Iterator[Database]:
+    """The test database at the latest schema, holding only the seed data.
+
+    Reset before the test (another test may have migrated down and up, or
+    an earlier run may have been interrupted) and after it.
+    """
+    command.upgrade(alembic_config(migrated_test_database), "head")  # no-op if current
+    db = Database.from_settings(postgres_settings)
+    reset_identity_data(db.engine, seed_snapshot)
+    try:
+        yield db
+    finally:
+        reset_identity_data(db.engine, seed_snapshot)
+        db.dispose()

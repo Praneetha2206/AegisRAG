@@ -17,10 +17,10 @@ from sqlalchemy import Column, Integer, MetaData, String, Table, inspect, select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import get_db_session
-from app.core.config import PROJECT_ROOT, Settings
+from app.core.config import Settings
 from app.db.session import APPLICATION_NAME, Database
 from app.main import create_app
-from tests.support import SettingsFactory, client_for, running
+from tests.support import SettingsFactory, alembic_config, client_for, running
 
 pytestmark = pytest.mark.postgres
 
@@ -46,14 +46,6 @@ def scratch_table(database: Database) -> Iterator[Table]:
 def count_rows(database: Database, table: Table) -> int:
     with database.session() as session:
         return len(session.execute(select(table)).all())
-
-
-def alembic_config(database_url: str) -> Config:
-    config = Config(str(PROJECT_ROOT / "alembic.ini"))
-    # Explicit URL for the test database; settings and .env are not used.
-    config.attributes["database_url"] = database_url
-    config.attributes["configure_logger"] = False
-    return config
 
 
 # --- Connectivity --------------------------------------------------------------
@@ -214,10 +206,14 @@ def test_dependency_commits_and_rolls_back(database: Database, scratch_table: Ta
 
 @pytest.fixture
 def migrations(test_database_url: str) -> Iterator[Config]:
+    """Start from an empty schema; afterwards restore the latest schema, which
+    the other PostgreSQL tests rely on."""
     config = alembic_config(test_database_url)
     command.downgrade(config, "base")
-    yield config
-    command.downgrade(config, "base")
+    try:
+        yield config
+    finally:
+        command.upgrade(config, "head")
 
 
 def current_revision(database: Database) -> str | None:

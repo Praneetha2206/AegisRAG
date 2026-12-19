@@ -15,12 +15,15 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api import root
+from app.api.errors import register_service_error_handler
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import UnhandledExceptionMiddleware, register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestContextMiddleware
 from app.db.session import Database
+from app.security.rate_limit import SlidingWindowRateLimiter
+from app.services.auth import AuthService
 from app.services.health import ReadinessCheck
 
 logger = logging.getLogger("aegisrag.app")
@@ -51,6 +54,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "version": __version__,
             "api_prefix": settings.api_prefix,
             "database_configured": database is not None,
+            "authentication_configured": app.state.auth is not None,
+            "self_registration_enabled": settings.self_registration_enabled,
         },
     )
     try:
@@ -92,6 +97,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.readiness_checks: dict[str, ReadinessCheck] = {}
     # Set by the lifespan when a database is configured.
     app.state.database = None
+    # Authentication needs a signing key; without one, auth endpoints and
+    # protected endpoints answer 503 (fail closed). Production requires it.
+    app.state.auth = AuthService.from_settings(settings) if settings.jwt_secret_key else None
+    # One limiter per application, shared by login, register and refresh,
+    # each counted separately per client IP.
+    app.state.auth_rate_limiter = SlidingWindowRateLimiter(settings.auth_rate_limit_per_minute)
 
     # Middleware added last runs first. Resulting order, outermost first:
     #   RequestContextMiddleware      request ID and logging for everything,
@@ -113,6 +124,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(RequestContextMiddleware)
 
     register_exception_handlers(app)
+    register_service_error_handler(app)
 
     app.include_router(root.router)
     app.include_router(api_router, prefix=settings.api_prefix)
