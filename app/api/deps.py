@@ -1,5 +1,6 @@
 """FastAPI dependencies shared by API endpoints."""
 
+import logging
 from collections.abc import Callable, Iterator
 from typing import Annotated
 
@@ -14,6 +15,8 @@ from app.security.principal import Principal
 from app.security.rate_limit import SlidingWindowRateLimiter
 from app.security.tokens import AccessTokenClaims, ExpiredTokenError, TokenError
 from app.services.auth import AuthService
+
+security_log = logging.getLogger("aegisrag.security")
 
 
 def get_database(request: Request) -> Database:
@@ -75,12 +78,17 @@ def get_access_token_claims(
     try:
         return auth.tokens.verify(credentials.credentials)
     except ExpiredTokenError:
+        # Routine: clients refresh expired tokens.
+        security_log.info("access_token_rejected", extra={"reason": "expired"})
         raise _unauthorized("token_expired", "The access token has expired.", invalid_token=True) from None
     except TokenError:
+        # Forged, tampered, wrong issuer/audience/type, or malformed.
+        security_log.warning("access_token_rejected", extra={"reason": "invalid"})
         raise _unauthorized("invalid_token", "The access token is invalid.", invalid_token=True) from None
 
 
 def get_current_principal(
+    request: Request,
     claims: Annotated[AccessTokenClaims, Depends(get_access_token_claims)],
     auth: Auth,
     session: DbSession,
@@ -93,7 +101,13 @@ def get_current_principal(
     """
     principal = auth.load_principal(session, claims.user_id, claims.issued_at)
     if principal is None:
+        security_log.warning(
+            "access_token_rejected",
+            extra={"reason": "account_inactive_or_revoked", "user_id": str(claims.user_id)},
+        )
         raise _unauthorized("invalid_token", "The access token is invalid.", invalid_token=True)
+    # For security events logged later in the request (app.api.errors).
+    request.state.actor_id = principal.user_id
     return principal
 
 
@@ -114,7 +128,15 @@ def require_permissions(*required: Permission) -> Callable[..., Principal]:
         raise ValueError("require_permissions needs at least one permission")
 
     def check(principal: CurrentPrincipal) -> Principal:
-        if principal.missing(*required):
+        missing = principal.missing(*required)
+        if missing:
+            security_log.warning(
+                "permission_denied",
+                extra={
+                    "actor_id": str(principal.user_id),
+                    "missing_permissions": sorted(str(p) for p in missing),
+                },
+            )
             raise ApiError(
                 403, "You do not have permission to perform this action.", code="forbidden"
             )
@@ -140,6 +162,8 @@ def rate_limited(scope: str) -> Callable[..., None]:
         client = request.client.host if request.client else "unknown"
         result = limiter.hit(f"{scope}:{client}")
         if not result.allowed:
+            # The client address is personal data: the request ID identifies the request.
+            security_log.warning("rate_limit_exceeded", extra={"scope": scope})
             raise ApiError(
                 429,
                 "Too many requests. Try again later.",

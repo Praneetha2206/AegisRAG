@@ -11,6 +11,9 @@ class ServiceError(Exception):
     """Base class for expected, client-facing failures."""
 
     code = "service_error"
+    # True when the raising code already logged a more specific security
+    # event, so the API error handler does not log the denial again.
+    logged_at_source = False
 
     def __init__(self, message: str, *, code: str | None = None) -> None:
         super().__init__(message)

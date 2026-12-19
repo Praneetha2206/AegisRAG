@@ -53,6 +53,7 @@ class DocumentNotFoundError(NotFoundError):
 
 class DocumentAccessDeniedError(PermissionDeniedError):
     code = "document_access_denied"
+    logged_at_source = True
 
     def __init__(self) -> None:
         super().__init__("You do not have sufficient access to this document.")
