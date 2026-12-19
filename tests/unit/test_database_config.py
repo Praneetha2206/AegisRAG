@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from app.core.config import parse_database_url
 from tests.support import (
-    PLACEHOLDER_DATABASE_URL,
+    PRODUCTION_REQUIRED,
     SettingsFactory,
     require_safe_test_database_url,
 )
@@ -130,7 +130,7 @@ def test_production_requires_a_database(make_settings: SettingsFactory) -> None:
 
 
 def test_production_accepts_a_database(make_settings: SettingsFactory) -> None:
-    settings = make_settings(environment="production", database_url=PLACEHOLDER_DATABASE_URL)
+    settings = make_settings(environment="production", **PRODUCTION_REQUIRED)
 
     assert settings.database_url is not None
 

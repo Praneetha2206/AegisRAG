@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
 
 from app.main import create_app
-from tests.support import PLACEHOLDER_DATABASE_URL, SettingsFactory, client_for
+from tests.support import PRODUCTION_REQUIRED, SettingsFactory, client_for
 
 pytestmark = pytest.mark.anyio
 
@@ -114,7 +114,7 @@ async def test_api_docs_are_disabled_in_production(
     make_settings: SettingsFactory, path: str
 ) -> None:
     app = create_app(
-        make_settings(environment="production", database_url=PLACEHOLDER_DATABASE_URL)
+        make_settings(environment="production", **PRODUCTION_REQUIRED)
     )
 
     async with client_for(app) as client:
@@ -125,7 +125,7 @@ async def test_api_docs_are_disabled_in_production(
 
 async def test_root_hides_docs_link_in_production(make_settings: SettingsFactory) -> None:
     app = create_app(
-        make_settings(environment="production", database_url=PLACEHOLDER_DATABASE_URL)
+        make_settings(environment="production", **PRODUCTION_REQUIRED)
     )
 
     async with client_for(app) as client:

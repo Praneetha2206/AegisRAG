@@ -20,3 +20,9 @@ sqlalchemy==2.1.10
 psycopg==3.3.10
 psycopg-binary==3.3.10; sys_platform != "win32"
 alembic==1.20.1
+
+# Authentication: Argon2id password hashing (argon2-cffi, with compiled
+# argon2-cffi-bindings and cffi) and JWT access tokens (PyJWT, pure Python;
+# HS256 needs no extra cryptography package).
+argon2-cffi==25.1.0
+PyJWT==2.15.1

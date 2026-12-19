@@ -18,6 +18,17 @@ SettingsFactory = Callable[..., Settings]
 # that never resolves, and no connection is made unless the app starts up.
 PLACEHOLDER_DATABASE_URL = "postgresql+psycopg://aegisrag:placeholder@db.invalid:5432/aegisrag"
 
+# A JWT signing key for tests only (random-looking, at least 32 bytes). Never
+# used outside the test suite.
+TEST_JWT_SECRET = "tEsT-only-kEy_9f3K2pQ7vX1mZ8rL4wN6bH0cY5jD"
+
+# Everything production settings require, for tests that only need valid
+# production settings: make_settings(environment="production", **PRODUCTION_REQUIRED)
+PRODUCTION_REQUIRED: dict[str, str] = {
+    "database_url": PLACEHOLDER_DATABASE_URL,
+    "jwt_secret_key": TEST_JWT_SECRET,
+}
+
 
 def isolate_settings_from_local_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stop Settings from reading AEGIS_* variables or the project's .env file."""

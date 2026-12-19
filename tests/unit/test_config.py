@@ -19,7 +19,12 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import PROJECT_ROOT, Environment, Settings, get_settings
-from tests.support import PLACEHOLDER_DATABASE_URL, isolate_settings_from_local_env
+from tests.support import (
+    PLACEHOLDER_DATABASE_URL,
+    PRODUCTION_REQUIRED,
+    TEST_JWT_SECRET,
+    isolate_settings_from_local_env,
+)
 
 # Captured at import time, before any fixture runs: the .env path that
 # production code uses.
@@ -53,6 +58,7 @@ def test_environment_variables_override_defaults(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("AEGIS_APP_NAME", "AegisRAG Test")
     monkeypatch.setenv("AEGIS_ENVIRONMENT", "production")
     monkeypatch.setenv("AEGIS_DATABASE_URL", PLACEHOLDER_DATABASE_URL)
+    monkeypatch.setenv("AEGIS_JWT_SECRET_KEY", TEST_JWT_SECRET)
     monkeypatch.setenv("AEGIS_API_VERSION", "v2")
     monkeypatch.setenv("AEGIS_DEBUG", "false")
 
@@ -309,13 +315,13 @@ def test_production_accepts_https_cors_origins() -> None:
     settings = make_settings(
         environment="production",
         cors_allowed_origins=["https://app.example.com"],
-        database_url=PLACEHOLDER_DATABASE_URL,
+        **PRODUCTION_REQUIRED,
     )
 
     assert settings.cors_allowed_origins == ["https://app.example.com"]
 
 
 def test_docs_are_disabled_in_production() -> None:
-    settings = make_settings(environment="production", database_url=PLACEHOLDER_DATABASE_URL)
+    settings = make_settings(environment="production", **PRODUCTION_REQUIRED)
 
     assert settings.docs_enabled is False

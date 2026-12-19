@@ -42,6 +42,15 @@ _ORIGIN_PATTERN = r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$"
 # The only supported database driver: PostgreSQL through Psycopg 3.
 DATABASE_DRIVER = "postgresql+psycopg"
 
+# HS256 keys shorter than the hash output (32 bytes) weaken the signature.
+JWT_SECRET_MIN_BYTES = 32
+# Fragments that mark a copied example value rather than a generated secret.
+_PLACEHOLDER_SECRET_MARKERS = ("change-me", "changeme", "placeholder", "example", "your-secret")
+
+# OWASP minimum for Argon2id: 19 MiB memory, 2 iterations. Enforced in production.
+ARGON2_MIN_PRODUCTION_MEMORY_KIB = 19_456
+ARGON2_MIN_PRODUCTION_TIME_COST = 2
+
 
 def parse_database_url(raw_url: str) -> URL:
     """Parse and check a PostgreSQL URL without ever echoing it.
@@ -57,6 +66,20 @@ def parse_database_url(raw_url: str) -> URL:
     if not url.database:
         raise ValueError("database URL must include a database name")
     return url
+
+
+def check_jwt_secret(secret: str) -> None:
+    """Reject secrets that are too short or obviously not random.
+
+    Error messages never contain the secret.
+    """
+    if len(secret.encode("utf-8")) < JWT_SECRET_MIN_BYTES:
+        raise ValueError(f"jwt_secret_key must be at least {JWT_SECRET_MIN_BYTES} bytes")
+    lowered = secret.lower()
+    if any(marker in lowered for marker in _PLACEHOLDER_SECRET_MARKERS):
+        raise ValueError("jwt_secret_key looks like a placeholder; generate a random secret")
+    if len(set(secret)) < 10:
+        raise ValueError("jwt_secret_key is not random enough; generate a random secret")
 
 
 class Environment(StrEnum):
@@ -113,6 +136,47 @@ class Settings(BaseSettings):
     # Server-side limit for any single SQL statement (0 disables it).
     database_statement_timeout_ms: Annotated[int, Field(ge=0, le=3_600_000)] = 30_000
 
+    # --- Authentication ---------------------------------------------------
+    # HMAC key that signs access tokens (HS256). Secret; at least 32 bytes.
+    # Generate with: python -c "import secrets; print(secrets.token_urlsafe(48))"
+    # Optional in development (authentication endpoints are then unavailable);
+    # required in production. Changing it invalidates every access token.
+    jwt_secret_key: SecretStr | None = None
+    jwt_issuer: Annotated[str, Field(pattern=r"^[A-Za-z0-9._:/-]{1,100}$")] = "aegisrag"
+    jwt_audience: Annotated[str, Field(pattern=r"^[A-Za-z0-9._:/-]{1,100}$")] = "aegisrag-api"
+    # Short-lived access tokens; sessions continue through refresh tokens.
+    access_token_ttl_minutes: Annotated[int, Field(ge=1, le=60)] = 15
+    # Each refresh token is valid this long, and is replaced on every use.
+    refresh_token_ttl_days: Annotated[int, Field(ge=1, le=90)] = 7
+    # Absolute limit for one login session, however often it is refreshed.
+    refresh_session_max_days: Annotated[int, Field(ge=1, le=365)] = 30
+
+    # Self-registration (POST /auth/register). Unset: enabled in development,
+    # disabled in production. Set explicitly to override.
+    allow_self_registration: bool | None = None
+
+    # Argon2id cost. Defaults: RFC 9106 low-memory profile (about 60 ms and
+    # 64 MiB per hash). Production requires at least the OWASP minimum.
+    password_hash_time_cost: Annotated[int, Field(ge=1, le=10)] = 3
+    password_hash_memory_kib: Annotated[int, Field(ge=8, le=1_048_576)] = 65_536
+    password_hash_parallelism: Annotated[int, Field(ge=1, le=16)] = 4
+    # Simultaneous hashes per process; each uses password_hash_memory_kib.
+    password_hash_max_concurrency: Annotated[int, Field(ge=1, le=64)] = 4
+
+    # Account lockout after repeated failed logins.
+    login_max_failed_attempts: Annotated[int, Field(ge=1, le=100)] = 5
+    login_lockout_minutes: Annotated[int, Field(ge=1, le=1440)] = 15
+    # Requests per client IP per minute to login, register and refresh
+    # (in-process limit; production should also limit at the reverse proxy).
+    auth_rate_limit_per_minute: Annotated[int, Field(ge=1, le=10_000)] = 20
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def _check_jwt_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            check_jwt_secret(value.get_secret_value())
+        return value
+
     @field_validator("database_url")
     @classmethod
     def _check_database_url(cls, value: SecretStr | None) -> SecretStr | None:
@@ -141,6 +205,38 @@ class Settings(BaseSettings):
         if self.environment is Environment.PRODUCTION and self.database_url is None:
             raise ValueError("database_url is required when environment is 'production'")
         return self
+
+    @model_validator(mode="after")
+    def _require_jwt_secret_in_production(self) -> Self:
+        if self.environment is Environment.PRODUCTION and self.jwt_secret_key is None:
+            raise ValueError("jwt_secret_key is required when environment is 'production'")
+        return self
+
+    @model_validator(mode="after")
+    def _require_strong_password_hashing_in_production(self) -> Self:
+        if self.environment is Environment.PRODUCTION and (
+            self.password_hash_memory_kib < ARGON2_MIN_PRODUCTION_MEMORY_KIB
+            or self.password_hash_time_cost < ARGON2_MIN_PRODUCTION_TIME_COST
+        ):
+            raise ValueError(
+                "password hashing in production needs at least "
+                f"{ARGON2_MIN_PRODUCTION_MEMORY_KIB} KiB memory and "
+                f"{ARGON2_MIN_PRODUCTION_TIME_COST} iterations"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_refresh_lifetimes(self) -> Self:
+        if self.refresh_token_ttl_days > self.refresh_session_max_days:
+            raise ValueError("refresh_token_ttl_days cannot exceed refresh_session_max_days")
+        return self
+
+    @property
+    def self_registration_enabled(self) -> bool:
+        """Explicit setting if given, else on in development and off in production."""
+        if self.allow_self_registration is not None:
+            return self.allow_self_registration
+        return self.environment is Environment.DEVELOPMENT
 
     @property
     def api_prefix(self) -> str:
