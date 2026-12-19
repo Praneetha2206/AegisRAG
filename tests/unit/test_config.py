@@ -1,8 +1,8 @@
 """Unit tests for app.core.config.
 
 Tests must never depend on the developer's own .env file or shell
-environment. The autouse ``isolated_settings`` fixture guarantees this for
-every test by:
+environment. The autouse ``isolated_settings`` fixture in tests/conftest.py
+guarantees this for every test by:
 
 * removing AEGIS_* variables from the environment,
 * pointing the class-level ``env_file`` at nothing, so ``Settings()`` and
@@ -13,35 +13,17 @@ every test by:
 test ends, so production behaviour is untouched outside the tests.
 """
 
-import os
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from app.core.config import PROJECT_ROOT, Environment, Settings, get_settings
+from tests.support import isolate_settings_from_local_env
 
 # Captured at import time, before any fixture runs: the .env path that
 # production code uses.
 PRODUCTION_ENV_FILE = Settings.model_config.get("env_file")
-
-
-def isolate_settings_from_local_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stop Settings from reading AEGIS_* variables or the project's .env file."""
-    for name in list(os.environ):
-        if name.upper().startswith("AEGIS_"):
-            monkeypatch.delenv(name)
-    monkeypatch.setitem(Settings.model_config, "env_file", None)
-
-
-@pytest.fixture(autouse=True)
-def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Run every test without the developer's environment or .env file."""
-    isolate_settings_from_local_env(monkeypatch)
-    get_settings.cache_clear()
-    yield
-    get_settings.cache_clear()
 
 
 def make_settings(**overrides: object) -> Settings:
@@ -60,6 +42,8 @@ def test_defaults() -> None:
     assert settings.api_version == "v1"
     assert settings.debug is False
     assert settings.api_prefix == "/api/v1"
+    assert settings.cors_allowed_origins == []
+    assert settings.docs_enabled is True
 
 
 # --- Environment variable overrides ------------------------------------------
@@ -282,3 +266,51 @@ def test_invalid_local_env_file_cannot_interfere(tmp_path: Path) -> None:
     # Leaving the context restores the previous configuration.
     assert Settings.model_config.get("env_file") == config_before
     get_settings.cache_clear()
+
+
+# --- CORS origins and API docs ------------------------------------------------
+
+
+def test_cors_origins_are_parsed_from_json_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "AEGIS_CORS_ALLOWED_ORIGINS", '["http://localhost:3000", "https://app.example.com"]'
+    )
+
+    assert make_settings().cors_allowed_origins == [
+        "http://localhost:3000",
+        "https://app.example.com",
+    ]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "*",
+        "https://*.example.com",
+        "http://localhost:3000/",
+        "https://example.com/path",
+        "example.com",
+        "ftp://example.com",
+        "null",
+    ],
+)
+def test_invalid_cors_origins_are_rejected(origin: str) -> None:
+    with pytest.raises(ValidationError, match="cors_allowed_origins"):
+        make_settings(cors_allowed_origins=[origin])
+
+
+def test_production_requires_https_cors_origins() -> None:
+    with pytest.raises(ValidationError, match="must use https://"):
+        make_settings(environment="production", cors_allowed_origins=["http://example.com"])
+
+
+def test_production_accepts_https_cors_origins() -> None:
+    settings = make_settings(
+        environment="production", cors_allowed_origins=["https://app.example.com"]
+    )
+
+    assert settings.cors_allowed_origins == ["https://app.example.com"]
+
+
+def test_docs_are_disabled_in_production() -> None:
+    assert make_settings(environment="production").docs_enabled is False

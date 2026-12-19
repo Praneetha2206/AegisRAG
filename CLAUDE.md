@@ -484,13 +484,18 @@ Project foundation:
 - [x] GitHub repository created.
 - [x] Initial project commit pushed.
 - [x] Foundational dependencies reviewed: runtime packages in `requirements.txt`, development and test packages in `requirements-dev.txt`.
+- [x] Application settings implemented (`app/core/config.py`).
+- [x] Initial FastAPI application implemented (`app/main.py` application factory).
+- [x] Liveness and readiness endpoints implemented (`/api/v1/health/live`, `/api/v1/health/ready`). Readiness has no dependency checks yet.
+- [x] Request IDs, structured request logging, consistent error responses and restrictive CORS implemented.
+- [x] Initial unit, integration and security tests added.
 
 Pending:
 
 - [ ] Finalize CLAUDE.md.
-- [ ] Implement initial FastAPI application.
-- [ ] Implement initial API endpoint.
-- [ ] Add initial automated tests.
+- [ ] PostgreSQL integration and database migrations.
+- [ ] Authentication.
+- [ ] Dockerfile and Docker Compose configuration.
 
 Important: Do not assume that planned application features have already been implemented.
 
