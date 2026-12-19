@@ -6,12 +6,13 @@ role-based access control and document-level permissions *inside* the
 retrieval pipeline, so that unauthorized content never reaches the language
 model.
 
-> **Status: backend foundation and database infrastructure.** The FastAPI
-> application, configuration, health checks, request IDs, structured logging,
-> error handling, CORS, and the PostgreSQL infrastructure (connection pool,
-> sessions, Alembic migrations, readiness check) are implemented and tested.
-> No database tables exist yet. Authentication, ChromaDB, Ollama and the RAG
-> pipeline are **planned and not implemented yet**.
+> **Status: identity and access control.** Implemented and tested: the
+> FastAPI foundation (configuration, health checks, request IDs, structured
+> logging, error handling, CORS), the PostgreSQL infrastructure, and
+> authentication, user management, role-based access control and
+> document-level access control. Documents currently hold **metadata and
+> permissions only**: document upload, text extraction, ChromaDB, embeddings,
+> Ollama and the RAG pipeline are **planned and not implemented yet**.
 
 ## Technology stack
 
@@ -21,11 +22,11 @@ model.
 | Web framework / server | FastAPI, Uvicorn | In use |
 | Validation and settings | Pydantic, pydantic-settings | In use |
 | Testing | pytest, HTTPX | In use |
-| Relational database | PostgreSQL 18, SQLAlchemy 2.1, Psycopg 3, Alembic | In use (infrastructure only, no tables yet) |
+| Relational database | PostgreSQL 18, SQLAlchemy 2.1, Psycopg 3, Alembic | In use |
 | Vector database | ChromaDB | Planned |
 | Embeddings | Sentence Transformers | Planned |
 | LLM runtime | Ollama (Qwen3:4b) | Planned |
-| Authentication | JWT | Planned |
+| Authentication | JWT (PyJWT, HS256), Argon2id password hashing (argon2-cffi) | In use |
 | Deployment | Docker, Docker Compose | Local PostgreSQL only; application image planned |
 
 ## Project layout
@@ -34,12 +35,17 @@ model.
 app/
 ├── main.py                  Application factory (create_app)
 ├── api/
-│   ├── deps.py              Shared dependencies (database session)
+│   ├── deps.py              Shared dependencies (session, current user, permissions, rate limits)
+│   ├── errors.py            Maps service errors to HTTP responses
 │   ├── root.py              GET /
 │   └── v1/
 │       ├── router.py        Collects all v1 endpoints
 │       └── endpoints/
-│           └── health.py    Liveness and readiness probes
+│           ├── health.py    Liveness and readiness probes
+│           ├── auth.py      Registration, login, tokens, password change
+│           ├── users.py     User administration and role assignment
+│           ├── roles.py     Roles and the permission catalogue
+│           └── documents.py Documents, document permissions, ownership
 ├── core/
 │   ├── config.py            Settings (environment variables / .env)
 │   ├── errors.py            Consistent JSON error responses
@@ -48,15 +54,17 @@ app/
 ├── db/
 │   ├── base.py              Declarative Base, naming conventions, mixins
 │   ├── session.py           Engine, pool, session factory (Database)
-│   └── models/              ORM models (none yet)
-├── schemas/                 Pydantic response models
-└── services/
-    └── health.py            Readiness check runner
+│   └── models/              Users, roles, permissions, refresh tokens, documents
+├── schemas/                 Pydantic request and response models
+├── security/                Passwords, tokens, permission catalogue, principal, rate limiter
+└── services/                Business logic: auth, sessions, users, roles, documents, document access
+scripts/create_admin.py      Creates or promotes an administrator
 tests/
 ├── unit/                    Isolated component tests
 ├── integration/             In-process API tests and PostgreSQL tests
 └── security/                Information disclosure, CORS, injection tests
 migrations/                  Alembic environment and migration scripts
+docs/security/               Security design and known limitations
 scripts/postgres/init/       Creates the test database in the container
 alembic.ini                  Alembic configuration (contains no credentials)
 docker-compose.yml           Local PostgreSQL for development and tests
@@ -102,6 +110,22 @@ variables use the `AEGIS_` prefix. `.env` is ignored by Git; never commit it.
 | `AEGIS_DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | Wait for PostgreSQL to accept a connection |
 | `AEGIS_DATABASE_STATEMENT_TIMEOUT_MS` | `30000` | Server-side limit per SQL statement; `0` disables it |
 | `AEGIS_TEST_DATABASE_URL` | unset | Test database for the PostgreSQL tests only. Its name must end in `_test`. Never used by the application. |
+| `AEGIS_JWT_SECRET_KEY` | unset | Access-token signing key. Secret, at least 32 random bytes. Without it, authentication is unavailable (`503`); **required in production**. Changing it signs everyone out. |
+| `AEGIS_JWT_ISSUER`, `AEGIS_JWT_AUDIENCE` | `aegisrag`, `aegisrag-api` | Token `iss` and `aud` claims, checked on every request |
+| `AEGIS_ACCESS_TOKEN_TTL_MINUTES` | `15` | Access-token lifetime (1–60) |
+| `AEGIS_REFRESH_TOKEN_TTL_DAYS` | `7` | Refresh-token lifetime without use |
+| `AEGIS_REFRESH_SESSION_MAX_DAYS` | `30` | Absolute limit of a login session, however often it is refreshed |
+| `AEGIS_ALLOW_SELF_REGISTRATION` | unset | Unset: on in development, off in production |
+| `AEGIS_PASSWORD_HASH_TIME_COST`, `_MEMORY_KIB`, `_PARALLELISM` | `3`, `65536`, `4` | Argon2id cost. Production requires at least 2 iterations and 19456 KiB. |
+| `AEGIS_PASSWORD_HASH_MAX_CONCURRENCY` | `4` | Simultaneous password hashes per process (each uses the memory above) |
+| `AEGIS_LOGIN_MAX_FAILED_ATTEMPTS`, `AEGIS_LOGIN_LOCKOUT_MINUTES` | `5`, `15` | Account lockout after consecutive failed logins |
+| `AEGIS_AUTH_RATE_LIMIT_PER_MINUTE` | `20` | Per client IP, per operation (login, registration, refresh, password change) |
+
+Generate a signing key with:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
 
 The `POSTGRES_*` variables in `.env` configure only the local PostgreSQL
 container (`docker-compose.yml`); keep them consistent with the URLs above.
@@ -118,9 +142,9 @@ In `production`, the interactive API docs (`/docs`, `/redoc`,
 ### Architecture
 
 * **PostgreSQL is the authoritative store** for structured data: users,
-  roles, document ownership, document permissions and audit events (all in
-  later milestones). ChromaDB will hold embeddings only and is never used to
-  decide who may see what.
+  roles, permissions, refresh tokens, document ownership and document
+  permissions (audit events will follow). ChromaDB will hold embeddings only
+  and is never used to decide who may see what.
 * **SQLAlchemy 2.1 (synchronous ORM) with Psycopg 3.** Endpoints that use the
   database are declared with `def` (not `async def`), so FastAPI runs them in
   its thread pool and blocking database calls never stall the event loop.
@@ -142,7 +166,8 @@ In `production`, the interactive API docs (`/docs`, `/redoc`,
   (`hide_parameters`).
 * **Models.** `app/db/base.py` defines the shared `Base` with constraint and
   index naming conventions, a UUID primary-key mixin and `created_at` /
-  `updated_at` timestamp mixins (`timestamptz`). No tables exist yet.
+  `updated_at` timestamp mixins (`timestamptz`). Models live in
+  `app/db/models/`.
 
 ### Local PostgreSQL (Docker)
 
@@ -196,7 +221,9 @@ alembic check                                     # fail if models and migration
 alembic upgrade head --sql                        # print the SQL without running it
 ```
 
-The history starts with an empty baseline migration. When adding a model:
+Migrations, in order: an empty baseline; users, roles and permissions (with
+the permission catalogue and the built-in `admin` and `user` roles seeded);
+refresh tokens; documents and document permissions. When adding a model:
 create it under `app/db/models/`, import it in `app/db/models/__init__.py`,
 run `alembic revision --autogenerate`, **review the generated script**
 (autogenerate cannot detect everything, for example renames), then apply it.
@@ -218,6 +245,47 @@ python -m uvicorn app.main:create_app --factory --reload --no-access-log
 
 The API is then available at <http://127.0.0.1:8000>, and in development the
 interactive docs at <http://127.0.0.1:8000/docs>.
+
+## Authentication and access control
+
+Full design, security events and known limitations:
+[docs/security/authentication-and-access-control.md](docs/security/authentication-and-access-control.md).
+
+### First-time setup
+
+1. Set `AEGIS_JWT_SECRET_KEY` in `.env` (see
+   [Environment configuration](#environment-configuration)).
+2. Apply the migrations: `alembic upgrade head`.
+3. Create the first administrator. Administrators can only be created this
+   way, never through the API. The password is prompted for twice and not
+   echoed:
+
+   ```powershell
+   python -m scripts.create_admin --email admin@example.com
+   ```
+
+   `--promote-existing` gives the `admin` role to an existing account
+   instead; `--password-stdin` reads the password from standard input for
+   automated setups.
+
+### How it works
+
+* **Sign in** with `POST /api/v1/auth/login`. The response holds a
+  15-minute **access token** (send it as `Authorization: Bearer <token>`)
+  and a **refresh token**. `POST /api/v1/auth/refresh` exchanges the refresh
+  token for a new pair; each refresh token works once, and reusing one ends
+  that login session.
+* **Roles and permissions.** Endpoints require permissions such as
+  `users:manage` or `documents:create`, never role names. The built-in roles
+  are `admin` and `user`; further roles are created through `/api/v1/roles`.
+  Role and permission changes apply on the next request, because they are
+  read from PostgreSQL every time rather than stored in the token.
+* **Documents.** The creator owns a document. Owners share it with users or
+  roles at `read`, `write`, `delete` or `admin` level. Without access, a
+  document answers `404`, exactly as if it did not exist.
+* **Administrators manage but do not read documents.** They can view and
+  change any document's permissions and owner, but cannot read, rename or
+  delete documents, or grant themselves access.
 
 ## Running the tests
 
@@ -258,6 +326,43 @@ python -m pytest -m "not postgres"    # everything else
 | GET | `/api/v1/health/live` | Liveness: `200 {"status": "alive"}` while the process can serve requests. Never checks dependencies. |
 | GET | `/api/v1/health/ready` | Readiness: `200` when every registered dependency check passes, `503` otherwise. |
 | GET | `/docs`, `/redoc`, `/openapi.json` | Interactive API documentation (development only) |
+
+Authentication (`/api/v1/auth`):
+
+| Method | Path | Access | Description |
+|---|---|---|---|
+| POST | `/register` | Anyone, when self-registration is on | Create a `user` account. Always `202`. |
+| POST | `/login` | Anyone | Access and refresh tokens |
+| POST | `/refresh` | Refresh token | Rotate the refresh token, new access token |
+| POST | `/logout` | Refresh token | End that session |
+| POST | `/logout-all` | Signed in | End every session and invalidate all access tokens |
+| POST | `/password` | Signed in | Change password; ends other sessions, returns new tokens |
+| GET | `/me` | Signed in | The current user, roles and permissions |
+
+Administration:
+
+| Method | Path | Permission |
+|---|---|---|
+| GET | `/api/v1/users`, `/api/v1/users/{id}` | `users:read` |
+| PATCH | `/api/v1/users/{id}` (status, display name) | `users:manage` |
+| POST | `/api/v1/users/{id}/unlock` | `users:manage` |
+| PUT, DELETE | `/api/v1/users/{id}/roles/{role}` | `roles:assign` |
+| GET | `/api/v1/roles`, `/api/v1/roles/{name}`, `/api/v1/permissions` | `roles:read` |
+| POST, PATCH, DELETE | `/api/v1/roles`, `/api/v1/roles/{name}` | `roles:manage` |
+
+Documents (`/api/v1/documents`; "level" is the caller's access to that document):
+
+| Method | Path | Required |
+|---|---|---|
+| POST | *(collection)*: create | `documents:create` |
+| GET | *(collection)*: list | Lists documents the caller can read |
+| GET | `/{id}` | `read` |
+| PATCH | `/{id}` (rename) | `write` |
+| DELETE | `/{id}` | `delete` |
+| GET | `/{id}/permissions` | Owner, `admin` level or `documents:manage_any` |
+| PUT, DELETE | `/{id}/permissions/users/{user_id}`, `/{id}/permissions/roles/{role}` | Owner, `admin` level or `documents:manage_any` |
+| DELETE | `/{id}/permissions/me` | Signed in (leave a shared document) |
+| POST | `/{id}/owner` (transfer ownership) | Owner or `documents:manage_any` |
 
 ### Readiness: current behaviour
 
@@ -383,3 +488,5 @@ Do not turn Smart App Control off to work around this.
 | Tests stop with `must name a database ending in '_test'` | `AEGIS_TEST_DATABASE_URL` points at a non-test database. This is the safety guard; fix the URL. |
 | PostgreSQL tests are skipped | `AEGIS_TEST_DATABASE_URL` is not set. |
 | `alembic` reports `AEGIS_DATABASE_URL is not set` | Set it in `.env` or the environment. |
+| Authentication endpoints return `503 auth_not_configured` | `AEGIS_JWT_SECRET_KEY` is not set. |
+| `python scripts/create_admin.py` fails with `No module named 'app'` | Run it as a module from the project root: `python -m scripts.create_admin`. |

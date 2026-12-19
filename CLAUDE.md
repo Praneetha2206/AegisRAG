@@ -509,10 +509,25 @@ Database infrastructure:
 - [x] Database exceptions are logged without their messages or values: safe traceback plus type, SQL operation, SQLSTATE, table, constraint and request ID (`app/core/exception_logging.py`), on the application, Uvicorn and connection-pool loggers.
 - [x] Unit tests, PostgreSQL integration tests (marker `postgres`, guarded test database) and database-error disclosure tests for API responses and logs.
 
+Authentication, user management, RBAC and document access control (decisions D1–D6, see `docs/security/authentication-and-access-control.md`):
+
+- [x] Argon2id password hashing (`argon2-cffi`), password policy, e-mail normalisation.
+- [x] Registration (self-registration on in development, off in production), login with generic failures, account lockout, per-IP rate limiting (in memory).
+- [x] JWT access tokens (`PyJWT`, HS256, 15 minutes, no roles in the token); the principal is loaded from PostgreSQL on every request.
+- [x] Refresh tokens: hashed, rotated under a row lock, reuse detection revokes the family; logout, logout-all, password change.
+- [x] Models and migrations: users, roles, permissions (seeded catalogue; built-in `admin` and `user` roles), refresh tokens, documents, document permissions.
+- [x] RBAC with permission-based endpoint checks, no self-modification, delegation and target ceilings, last-administrator protection.
+- [x] Document ACL: owner plus user and role grants at read/write/delete/admin levels; 404 without access; administrators manage but cannot read documents (`documents:read_any` granted to no role).
+- [x] `accessible_document_ids` and `authorized_subset` (`app/services/document_access.py`) for the future retrieval pipeline. Documents currently have metadata only.
+- [x] Structured security events on the `aegisrag.security` logger, without personal data. No persistent audit table yet.
+- [x] `scripts/create_admin.py` for the first administrator.
+- [x] Unit, PostgreSQL integration and security tests, including IDOR, cross-user leakage and privilege-escalation tests.
+
 Pending:
 
 - [ ] Finalize CLAUDE.md.
-- [ ] Authentication.
+- [ ] Persistent audit log (`audit_events`) and audit API.
+- [ ] Scheduled clean-up of expired refresh tokens.
 - [ ] Application Dockerfile and full Docker Compose deployment (Compose currently runs PostgreSQL only).
 
 Important: Do not assume that planned application features have already been implemented.
@@ -527,10 +542,11 @@ Completed milestones (verified with tests before each commit):
 2. Typed application settings.
 3. FastAPI backend foundation: application factory, health endpoints, request IDs, structured logging, error handling and CORS.
 4. PostgreSQL database infrastructure: SQLAlchemy engine and sessions, Alembic migrations, PostgreSQL readiness check, local PostgreSQL via Docker Compose, safe database exception logging.
+5. Authentication, user management, RBAC and document-level access control.
 
-Next milestone: **Authentication** (user registration, secure password hashing, login, JWT access tokens and protected endpoints), as described in section 4.1. It introduces the first domain models (users and roles) and their first real migration. Start it only when the developer explicitly asks, and get approval for any new dependency (for example the password hashing library) before installing it.
+Next milestone: to be chosen by the developer (for example document ingestion, the persistent audit log, or the application Docker image). Start it only when the developer explicitly asks, and get approval for any new dependency before installing it.
 
-Until authentication, RBAC and document-level access control exist, do not start document ingestion, ChromaDB, embeddings, retrieval or LLM integration: documents must never be stored or retrieved without access control in place.
+Document ingestion, ChromaDB, embeddings, retrieval and LLM integration must use the existing document access control: filter retrieval with `accessible_document_ids` and re-check retrieved documents with `authorized_subset` before any chunk enters the LLM context. Never store document content without an owner and access rules.
 
 PostgreSQL is the authoritative source for users, roles, document ownership and permissions. ChromaDB must never be used to make access-control decisions.
 
