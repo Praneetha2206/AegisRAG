@@ -1,0 +1,512 @@
+# AegisRAG – Claude Code Development Instructions
+
+## 1. Project Overview
+
+AegisRAG is a Security-Aware Retrieval-Augmented Generation (RAG) System designed to provide reliable, context-aware answers from private documents while enforcing strict access control and protecting against security threats.
+
+The objective is to develop a functional, secure and production-oriented document intelligence application.
+
+Unlike conventional RAG applications, AegisRAG integrates security mechanisms directly into the retrieval and generation pipeline.
+
+Core capabilities:
+
+- Retrieval-Augmented Generation.
+- Semantic and keyword-based retrieval.
+- Locally hosted Large Language Models.
+- User authentication.
+- Role-Based Access Control (RBAC).
+- Document-Level Access Control (ACL).
+- Prompt injection protection.
+- Security monitoring and audit logging.
+- Automated security evaluation.
+- Containerized deployment.
+
+The application must ensure that users can retrieve information only from documents they are authorized to access.
+
+## 2. Technology Stack
+
+Use the following technologies unless a change is discussed and explicitly approved.
+
+| Component | Technology |
+|---|---|
+| Programming Language | Python 3.13 |
+| Backend Framework | FastAPI |
+| API Server | Uvicorn |
+| LLM Runtime | Ollama |
+| Initial LLM | Qwen3:4b |
+| Embedding Model | Sentence Transformers |
+| Vector Database | ChromaDB |
+| Relational Database | PostgreSQL |
+| Data Validation | Pydantic |
+| Authentication | JWT |
+| Testing | Pytest |
+| HTTP Testing | HTTPX |
+| Containerization | Docker |
+| Orchestration | Docker Compose |
+| Version Control | Git and GitHub |
+
+Do not introduce additional frameworks or dependencies without explaining their purpose and necessity.
+
+Verify compatibility with Python 3.13 before recommending dependencies.
+
+## 3. Project Architecture
+
+Maintain a modular architecture.
+
+Current intended structure:
+
+```text
+AegisRAG/
+│
+├── app/
+│   ├── api/
+│   │   └── v1/
+│   │       ├── endpoints/
+│   │       └── router.py
+│   │
+│   ├── core/
+│   ├── db/
+│   │   └── models/
+│   ├── schemas/
+│   ├── services/
+│   ├── rag/
+│   ├── security/
+│   └── main.py
+│
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   └── security/
+│
+├── migrations/
+├── scripts/
+├── data/
+│   ├── uploads/
+│   └── chroma/
+│
+├── docs/
+│   ├── architecture/
+│   └── security/
+│
+├── .github/
+│   └── workflows/
+│
+├── .env.example
+├── .gitignore
+├── CLAUDE.md
+├── docker-compose.yml
+├── requirements.txt
+└── README.md
+```
+
+The structure may evolve when implementation requirements become clearer.
+
+Keep responsibilities separated:
+
+- `api/`: REST API endpoints and routing.
+- `core/`: Application configuration and shared infrastructure.
+- `db/`: Database connections and models.
+- `schemas/`: Pydantic schemas.
+- `services/`: Application business logic.
+- `rag/`: Document ingestion, chunking, embeddings, retrieval and generation.
+- `security/`: Authentication, authorization, RBAC, ACL, prompt injection protection and auditing.
+- `tests/`: Automated testing.
+
+Avoid putting business logic directly inside API endpoint functions.
+
+Do not create unnecessary abstractions or directories without a clear architectural reason.
+
+## 4. Security Requirements
+
+Security is the central differentiator of AegisRAG.
+
+All security-sensitive functionality must be implemented carefully and tested.
+
+### 4.1 Authentication
+
+Implement:
+
+- User registration.
+- Secure password hashing.
+- Login.
+- JWT access tokens.
+- Token validation.
+- Protected API endpoints.
+
+Never store plaintext passwords.
+
+Never expose authentication secrets in source code or logs.
+
+### 4.2 Role-Based Access Control
+
+Implement configurable roles and permissions.
+
+Initial roles:
+
+- Administrator.
+- Manager.
+- Employee.
+- Viewer.
+
+Roles must determine which application operations a user can perform.
+
+Avoid permanently hardcoding role permissions into unrelated application components.
+
+### 4.3 Document-Level Access Control
+
+Document permissions must be enforced during retrieval.
+
+Critical requirement:
+
+Unauthorized document chunks must NEVER enter the LLM context.
+
+Do not rely exclusively on filtering the generated response.
+
+Implement:
+
+1. User authentication.
+2. Role and permission verification.
+3. Document-level access filtering during retrieval.
+4. Validation of retrieved document references before generation.
+
+Test for cross-user information leakage and permission bypasses.
+
+### 4.4 Prompt Injection Protection
+
+Investigate and implement layered protection against malicious instructions embedded in uploaded documents.
+
+Potential mechanisms:
+
+- Document content screening.
+- Suspicious instruction detection.
+- Separation of system instructions and retrieved content.
+- Context isolation.
+- Strict system prompts.
+- Tool and action restrictions.
+- Output validation.
+- Security testing.
+
+Do not claim that prompt injection can be completely prevented.
+
+Evaluate the effectiveness and limitations of implemented controls.
+
+### 4.5 Audit Logging
+
+Record security-relevant events, including:
+
+- Login attempts.
+- Authentication failures.
+- Document uploads.
+- Permission changes.
+- Access-denied events.
+- Retrieval requests.
+- Prompt injection detection events.
+- Administrative actions.
+
+Never log passwords, access tokens or unnecessary sensitive document contents.
+
+## 5. RAG Pipeline
+
+Develop the RAG pipeline incrementally.
+
+### Stage 1: Basic RAG
+
+Implement:
+
+1. Document ingestion.
+2. Text extraction.
+3. Text preprocessing.
+4. Chunking.
+5. Embedding generation.
+6. Vector storage.
+7. Similarity search.
+8. Context construction.
+9. LLM response generation.
+
+### Stage 2: Improved Retrieval
+
+Investigate:
+
+- Semantic search.
+- BM25 keyword search.
+- Hybrid retrieval.
+- Reranking.
+- Query rewriting.
+- Metadata filtering.
+- Context optimization.
+
+### Stage 3: Advanced RAG
+
+Potential extensions:
+
+- Multi-query retrieval.
+- Query decomposition.
+- HyDE.
+- Adaptive retrieval.
+- Contextual compression.
+- Retrieval evaluation.
+
+Advanced techniques should only be implemented when they provide measurable value.
+
+Do not introduce advanced RAG techniques before the basic pipeline works correctly.
+
+## 6. Database Requirements
+
+### PostgreSQL
+
+Use PostgreSQL for structured application data:
+
+- Users.
+- Roles.
+- Permissions.
+- Document metadata.
+- Document ACLs.
+- Audit logs.
+
+Use proper relational database design and constraints.
+
+### ChromaDB
+
+Use ChromaDB for:
+
+- Document embeddings.
+- Chunk representations.
+- Retrieval metadata.
+
+Ensure document identifiers and metadata support secure retrieval filtering.
+
+Do not assume vector database metadata filtering alone is sufficient authorization enforcement.
+
+## 7. Coding Standards
+
+Follow these development standards:
+
+- Use Python type hints.
+- Follow PEP 8 conventions.
+- Write descriptive function and variable names.
+- Keep functions focused and manageable.
+- Use Pydantic for request and response validation.
+- Implement appropriate exception handling.
+- Avoid duplicated logic.
+- Use dependency injection where appropriate.
+- Separate configuration from application logic.
+- Document important architectural decisions.
+- Avoid unnecessary dependencies.
+
+Use asynchronous functionality appropriately within FastAPI.
+
+Never silently introduce breaking architectural changes.
+
+## 8. Testing Requirements
+
+Testing is mandatory throughout development.
+
+### Unit Tests
+
+Test individual components:
+
+- Chunking.
+- Embedding generation.
+- Retrieval.
+- Authorization.
+- Input validation.
+- Security utilities.
+
+### Integration Tests
+
+Test interactions between:
+
+- FastAPI and PostgreSQL.
+- FastAPI and ChromaDB.
+- Retrieval and generation.
+- Authentication and protected endpoints.
+
+### Security Tests
+
+Test:
+
+- Unauthenticated API access.
+- Unauthorized document retrieval.
+- RBAC bypass attempts.
+- Modified retrieval parameters.
+- Revoked document permissions.
+- Malicious document instructions.
+- Cross-user information leakage.
+- Invalid authentication tokens.
+- Unauthorized administrative actions.
+
+Never consider a feature complete merely because its code has been generated.
+
+Run relevant tests and verify their results.
+
+Do not modify tests simply to make incorrect implementations pass.
+
+## 9. Production and Deployment Requirements
+
+Deployment is an explicit project objective.
+
+AegisRAG must eventually be deployed as a working application.
+
+Development decisions must account for production deployment from the beginning.
+
+Requirements:
+
+- Dockerized application.
+- Docker Compose orchestration.
+- PostgreSQL persistence.
+- Persistent vector database storage.
+- Environment-based configuration.
+- Secure secret management.
+- Database migrations.
+- Health-check endpoints.
+- Structured logging.
+- Error handling.
+- Automated tests.
+- Reproducible deployment instructions.
+- Production configuration.
+- API security.
+- Resource management.
+
+Do not assume the production environment must use the same local Ollama configuration.
+
+Evaluate hosting and model deployment requirements before selecting the final infrastructure.
+
+Never expose secrets in Docker images, GitHub repositories or logs.
+
+## 10. Development Workflow
+
+Follow an incremental development approach.
+
+For every new feature:
+
+1. Explain the problem being solved.
+2. Explain the relevant technical concepts.
+3. Discuss the proposed implementation.
+4. Identify affected files.
+5. Implement only the required component.
+6. Explain important code decisions.
+7. Run relevant tests.
+8. Fix identified problems.
+9. Verify functionality.
+10. Update documentation where necessary.
+
+Do not generate the entire application in one prompt.
+
+Do not move to the next major implementation stage until the current stage has been tested.
+
+Before modifying existing files:
+
+- Inspect the existing implementation.
+- Understand its dependencies.
+- Preserve working functionality.
+- Avoid unnecessary rewrites.
+
+Ask for approval before making major architectural changes or introducing substantial new dependencies.
+
+## 11. Git and Version Control
+
+Use Git throughout development.
+
+Development practices:
+
+- Make small, meaningful commits.
+- Use descriptive commit messages.
+- Keep `.env` and other secrets out of Git.
+- Never commit uploaded private documents.
+- Never commit local database files or generated vector storage.
+- Review changes before committing.
+
+Keep the GitHub repository synchronized with verified implementation milestones.
+
+## 12. Documentation
+
+Maintain the following documentation:
+
+- README.md.
+- Architecture documentation.
+- API documentation.
+- Security documentation.
+- Installation instructions.
+- Deployment instructions.
+- Testing instructions.
+
+Documentation must reflect the actual implementation.
+
+Never document an unimplemented feature as completed.
+
+## 13. Interaction Guidelines
+
+Act as a senior software engineering mentor and development assistant.
+
+The developer is building AegisRAG to strengthen practical skills in:
+
+- AI and RAG engineering.
+- Backend development.
+- Application security.
+- DevSecOps.
+- Software architecture.
+- Deployment and infrastructure.
+
+Therefore:
+
+- Explain concepts before implementation.
+- Explain why a technology or design decision is appropriate.
+- Provide commands suitable for Windows PowerShell unless otherwise specified.
+- Give step-by-step instructions.
+- Explain errors and their underlying causes.
+- Challenge weak architectural decisions.
+- Avoid unnecessary complexity.
+- Encourage independent understanding rather than blind code acceptance.
+
+Do not assume the developer already understands an advanced concept.
+
+## 14. Current Development Status
+
+Environment preparation:
+
+- [x] Python 3.13 installed.
+- [x] Git installed.
+- [x] Docker Desktop installed.
+- [x] Ollama installed.
+- [x] Qwen3:4b downloaded.
+- [x] Python virtual environment created.
+- [x] Foundational dependencies installed.
+
+Project foundation:
+
+- [x] AegisRAG project directory created.
+- [x] Initial folder structure created.
+- [x] Git repository initialized.
+- [x] `.gitignore` configured.
+- [x] GitHub repository created.
+- [x] Initial project commit pushed.
+
+Pending:
+
+- [ ] Finalize CLAUDE.md.
+- [ ] Review foundational dependencies.
+- [ ] Implement initial FastAPI application.
+- [ ] Implement initial API endpoint.
+- [ ] Add initial automated tests.
+
+Important: Do not assume that planned application features have already been implemented.
+
+Always inspect the actual source code and tests before reporting implementation status.
+
+## 15. Immediate Development Objective
+
+The immediate objective is to establish the application foundation.
+
+Proceed in this order:
+
+1. Finalize project instructions.
+2. Review and finalize dependencies.
+3. Configure application settings.
+4. Create the initial FastAPI application.
+5. Implement a basic health-check endpoint.
+6. Write tests for the endpoint.
+7. Run the application and verify functionality.
+
+Do not start implementing authentication, RAG functionality or database integration until the initial application foundation is working.
+
+**Final principle: Build AegisRAG incrementally, securely and with production deployment as a continuous requirement.**
