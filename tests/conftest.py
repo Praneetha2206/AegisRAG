@@ -2,8 +2,12 @@
 
 Every test runs without the developer's AEGIS_* variables or .env file, and
 with a clean ``get_settings()`` cache. API tests talk to the application
-in-process through HTTPX's ASGI transport: no server, network, database,
-vector store or LLM is needed.
+in-process through HTTPX's ASGI transport.
+
+PostgreSQL tests (marked ``postgres``) use a real, dedicated test database
+from AEGIS_TEST_DATABASE_URL, whose name must end in "_test". If it is not
+configured they are skipped with a visible reason (see ``pytest -ra``); no
+other database is ever substituted.
 """
 
 from collections.abc import AsyncIterator, Iterator
@@ -13,8 +17,32 @@ import pytest
 from fastapi import FastAPI
 
 from app.core.config import Settings, get_settings
+from app.db.session import Database
 from app.main import create_app
-from tests.support import SettingsFactory, client_for, isolate_settings_from_local_env
+from tests.support import (
+    TEST_DATABASE_URL_VARIABLE,
+    SettingsFactory,
+    client_for,
+    isolate_settings_from_local_env,
+    load_test_database_url,
+)
+
+try:
+    TEST_DATABASE_URL = load_test_database_url()
+except ValueError as error:
+    # Stop the whole run: an unsafe URL could point at real data.
+    raise pytest.UsageError(str(error)) from None
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if TEST_DATABASE_URL is not None:
+        return
+    skip = pytest.mark.skip(
+        reason=f"PostgreSQL tests need {TEST_DATABASE_URL_VARIABLE} (see README, Testing)"
+    )
+    for item in items:
+        if "postgres" in item.keywords:
+            item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)
@@ -51,3 +79,26 @@ def app(make_settings: SettingsFactory) -> FastAPI:
 async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     async with client_for(app) as http_client:
         yield http_client
+
+
+# --- PostgreSQL ---------------------------------------------------------------
+
+
+@pytest.fixture
+def test_database_url() -> str:
+    if TEST_DATABASE_URL is None:  # pragma: no cover - such tests are skipped
+        pytest.skip(f"{TEST_DATABASE_URL_VARIABLE} is not set")
+    return TEST_DATABASE_URL
+
+
+@pytest.fixture
+def postgres_settings(make_settings: SettingsFactory, test_database_url: str) -> Settings:
+    """Settings pointing at the dedicated test database."""
+    return make_settings(database_url=test_database_url)
+
+
+@pytest.fixture
+def database(postgres_settings: Settings) -> Iterator[Database]:
+    db = Database.from_settings(postgres_settings)
+    yield db
+    db.dispose()

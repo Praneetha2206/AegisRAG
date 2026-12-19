@@ -37,6 +37,8 @@ Use the following technologies unless a change is discussed and explicitly appro
 | Embedding Model | Sentence Transformers |
 | Vector Database | ChromaDB |
 | Relational Database | PostgreSQL |
+| ORM and Migrations | SQLAlchemy 2.x (sync), Alembic |
+| PostgreSQL Driver | Psycopg 3 |
 | Data Validation | Pydantic |
 | Authentication | JWT |
 | Testing | Pytest |
@@ -66,6 +68,8 @@ AegisRAG/
 │   │
 │   ├── core/
 │   ├── db/
+│   │   ├── base.py
+│   │   ├── session.py
 │   │   └── models/
 │   ├── schemas/
 │   ├── services/
@@ -92,6 +96,7 @@ AegisRAG/
 │   └── workflows/
 │
 ├── .env.example
+├── alembic.ini
 ├── .gitattributes
 ├── .gitignore
 ├── CLAUDE.md
@@ -474,6 +479,8 @@ Environment preparation:
 - [x] Qwen3:4b downloaded.
 - [x] Python virtual environment created.
 - [x] Foundational dependencies installed.
+- [x] PostgreSQL 18 client tools installed, `bin` on the user PATH (Psycopg uses the signed `libpq.dll`; Windows Smart App Control blocks `psycopg-binary`).
+- [x] SQLAlchemy installed without compiled extensions (Smart App Control blocks them; see README, Windows notes).
 
 Project foundation:
 
@@ -486,16 +493,27 @@ Project foundation:
 - [x] Foundational dependencies reviewed: runtime packages in `requirements.txt`, development and test packages in `requirements-dev.txt`.
 - [x] Application settings implemented (`app/core/config.py`).
 - [x] Initial FastAPI application implemented (`app/main.py` application factory).
-- [x] Liveness and readiness endpoints implemented (`/api/v1/health/live`, `/api/v1/health/ready`). Readiness has no dependency checks yet.
+- [x] Liveness and readiness endpoints implemented (`/api/v1/health/live`, `/api/v1/health/ready`).
 - [x] Request IDs, structured request logging, consistent error responses and restrictive CORS implemented.
 - [x] Initial unit, integration and security tests added.
+
+Database infrastructure:
+
+- [x] Database settings (`AEGIS_DATABASE_URL` as a secret, pool and timeout settings; required in production).
+- [x] Synchronous SQLAlchemy engine, pool and session factory (`app/db/session.py`), created and disposed by the application lifespan.
+- [x] Per-request session dependency with rollback and cleanup (`app/api/deps.py`).
+- [x] Declarative `Base` with naming conventions, UUID primary-key and timestamp mixins (`app/db/base.py`). No domain models yet.
+- [x] Alembic configured from application settings, with an empty baseline migration. Migrations are never run at start-up.
+- [x] PostgreSQL readiness check (`postgres`, run in a worker thread).
+- [x] Local PostgreSQL 18 via Docker Compose (development database `aegisrag`, test database `aegisrag_test`).
+- [x] Database exceptions are logged without their messages or values: safe traceback plus type, SQL operation, SQLSTATE, table, constraint and request ID (`app/core/exception_logging.py`), on the application, Uvicorn and connection-pool loggers.
+- [x] Unit tests, PostgreSQL integration tests (marker `postgres`, guarded test database) and database-error disclosure tests for API responses and logs.
 
 Pending:
 
 - [ ] Finalize CLAUDE.md.
-- [ ] PostgreSQL integration and database migrations.
 - [ ] Authentication.
-- [ ] Dockerfile and Docker Compose configuration.
+- [ ] Application Dockerfile and full Docker Compose deployment (Compose currently runs PostgreSQL only).
 
 Important: Do not assume that planned application features have already been implemented.
 
@@ -503,18 +521,17 @@ Always inspect the actual source code and tests before reporting implementation 
 
 ## 15. Immediate Development Objective
 
-The immediate objective is to establish the application foundation.
+Completed milestones (verified with tests before each commit):
 
-Proceed in this order:
+1. Repository hygiene and dependency files.
+2. Typed application settings.
+3. FastAPI backend foundation: application factory, health endpoints, request IDs, structured logging, error handling and CORS.
+4. PostgreSQL database infrastructure: SQLAlchemy engine and sessions, Alembic migrations, PostgreSQL readiness check, local PostgreSQL via Docker Compose, safe database exception logging.
 
-1. Finalize project instructions.
-2. Review and finalize dependencies.
-3. Configure application settings.
-4. Create the initial FastAPI application.
-5. Implement a basic health-check endpoint.
-6. Write tests for the endpoint.
-7. Run the application and verify functionality.
+Next milestone: **Authentication** (user registration, secure password hashing, login, JWT access tokens and protected endpoints), as described in section 4.1. It introduces the first domain models (users and roles) and their first real migration. Start it only when the developer explicitly asks, and get approval for any new dependency (for example the password hashing library) before installing it.
 
-Do not start implementing authentication, RAG functionality or database integration until the initial application foundation is working.
+Until authentication, RBAC and document-level access control exist, do not start document ingestion, ChromaDB, embeddings, retrieval or LLM integration: documents must never be stored or retrieved without access control in place.
+
+PostgreSQL is the authoritative source for users, roles, document ownership and permissions. ChromaDB must never be used to make access-control decisions.
 
 **Final principle: Build AegisRAG incrementally, securely and with production deployment as a continuous requirement.**

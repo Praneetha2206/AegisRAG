@@ -11,3 +11,12 @@ pydantic==2.14.4
 # Configuration
 pydantic-settings==2.16.4
 python-dotenv==1.2.4
+
+# Database: PostgreSQL via SQLAlchemy (sync ORM) and the Psycopg 3 driver.
+# psycopg-binary bundles libpq and is used on Linux (CI, containers,
+# production). On Windows, psycopg uses the signed libpq.dll from the
+# PostgreSQL "Command Line Tools" instead: see README, "Windows notes".
+sqlalchemy==2.1.10
+psycopg==3.3.10
+psycopg-binary==3.3.10; sys_platform != "win32"
+alembic==1.20.1

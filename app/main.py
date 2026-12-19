@@ -20,15 +20,29 @@ from app.core.config import Settings, get_settings
 from app.core.errors import UnhandledExceptionMiddleware, register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestContextMiddleware
+from app.db.session import Database
 from app.services.health import ReadinessCheck
 
 logger = logging.getLogger("aegisrag.app")
 
 
+READINESS_CHECK_POSTGRES = "postgres"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
-    # Configuration only: no secrets are logged here.
+
+    # The engine is created here, not at import time, and does not connect
+    # yet: a database that is down delays readiness, not start-up. Migrations
+    # are never run automatically; see README "Database migrations".
+    database: Database | None = None
+    if settings.database_url is not None:
+        database = Database.from_settings(settings)
+        app.state.database = database
+        app.state.readiness_checks[READINESS_CHECK_POSTGRES] = database.check_readiness
+
+    # Configuration only: no secrets (and never the database URL) are logged.
     logger.info(
         "application_started",
         extra={
@@ -36,10 +50,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "environment": settings.environment.value,
             "version": __version__,
             "api_prefix": settings.api_prefix,
+            "database_configured": database is not None,
         },
     )
-    yield
-    logger.info("application_stopped")
+    try:
+        yield
+    finally:
+        if database is not None:
+            app.state.readiness_checks.pop(READINESS_CHECK_POSTGRES, None)
+            app.state.database = None
+            database.dispose()
+        logger.info("application_stopped")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -65,9 +86,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.dependency_overrides[get_settings] = lambda: settings
-    # Dependency checks are registered here as integrations are added
-    # (PostgreSQL, ChromaDB, Ollama). None exist yet.
+    # Readiness checks are registered by name as integrations start up.
+    # PostgreSQL registers "postgres" in the lifespan when configured;
+    # ChromaDB and Ollama will follow in later milestones.
     app.state.readiness_checks: dict[str, ReadinessCheck] = {}
+    # Set by the lifespan when a database is configured.
+    app.state.database = None
 
     # Middleware added last runs first. Resulting order, outermost first:
     #   RequestContextMiddleware      request ID and logging for everything,

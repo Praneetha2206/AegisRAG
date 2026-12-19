@@ -27,8 +27,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Self
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, SecretStr, StringConstraints, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 # app/core/config.py -> parents[2] is the project root.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -36,6 +38,25 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # A browser origin: scheme, host and optional port. No path, no trailing
 # slash and no wildcards, so "*" can never be configured.
 _ORIGIN_PATTERN = r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$"
+
+# The only supported database driver: PostgreSQL through Psycopg 3.
+DATABASE_DRIVER = "postgresql+psycopg"
+
+
+def parse_database_url(raw_url: str) -> URL:
+    """Parse and check a PostgreSQL URL without ever echoing it.
+
+    Error messages never contain the URL, because it includes the password.
+    """
+    try:
+        url = make_url(raw_url)
+    except ArgumentError:
+        raise ValueError("database URL is not a valid SQLAlchemy URL") from None
+    if url.drivername != DATABASE_DRIVER:
+        raise ValueError(f"database URL must use the '{DATABASE_DRIVER}' driver")
+    if not url.database:
+        raise ValueError("database URL must include a database name")
+    return url
 
 
 class Environment(StrEnum):
@@ -58,6 +79,9 @@ class Settings(BaseSettings):
         extra="ignore",
         # Settings are read-only after start-up.
         frozen=True,
+        # Never copy rejected values into validation errors: a database URL
+        # contains a password, and errors end up in logs and tracebacks.
+        hide_input_in_errors=True,
     )
 
     app_name: Annotated[
@@ -74,6 +98,28 @@ class Settings(BaseSettings):
     # Empty by default: no cross-origin browser access at all.
     cors_allowed_origins: list[Annotated[str, Field(pattern=_ORIGIN_PATTERN)]] = []
 
+    # PostgreSQL connection URL, e.g. postgresql+psycopg://user:pass@host:5432/db.
+    # SecretStr: shown as '**********' when printed or logged. Optional in
+    # development (the app then runs without a database); required in
+    # production.
+    database_url: SecretStr | None = None
+    # Connection pool: up to pool_size + max_overflow connections per process.
+    database_pool_size: Annotated[int, Field(ge=1, le=100)] = 5
+    database_max_overflow: Annotated[int, Field(ge=0, le=100)] = 10
+    # How long a request waits for a free pooled connection before failing.
+    database_pool_timeout_seconds: Annotated[float, Field(gt=0, le=120)] = 10
+    # How long to wait for PostgreSQL to accept a new connection.
+    database_connect_timeout_seconds: Annotated[int, Field(ge=1, le=60)] = 5
+    # Server-side limit for any single SQL statement (0 disables it).
+    database_statement_timeout_ms: Annotated[int, Field(ge=0, le=3_600_000)] = 30_000
+
+    @field_validator("database_url")
+    @classmethod
+    def _check_database_url(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            parse_database_url(value.get_secret_value())
+        return value
+
     @model_validator(mode="after")
     def _reject_debug_in_production(self) -> Self:
         if self.environment is Environment.PRODUCTION and self.debug:
@@ -88,6 +134,12 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "cors_allowed_origins must use https:// when environment is 'production'"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _require_database_in_production(self) -> Self:
+        if self.environment is Environment.PRODUCTION and self.database_url is None:
+            raise ValueError("database_url is required when environment is 'production'")
         return self
 
     @property

@@ -10,9 +10,10 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+from sqlalchemy.exc import OperationalError
 
 from app.main import create_app
-from tests.support import SettingsFactory, client_for
+from tests.support import PLACEHOLDER_DATABASE_URL, SettingsFactory, client_for
 
 pytestmark = pytest.mark.anyio
 
@@ -29,6 +30,15 @@ def add_sensitive_routes(app: FastAPI) -> None:
     @app.get("/test/crash")
     async def crash() -> None:
         raise RuntimeError(f"connection to postgresql://admin:{SECRET}@db failed")
+
+    @app.get("/test/database-error")
+    def database_error() -> None:
+        # Shaped like a real driver error: the SQL and connection details.
+        raise OperationalError(
+            "SELECT * FROM users WHERE email = %(email)s",
+            {"email": "person@example.com"},
+            Exception(f'connection to server at "db.internal" failed: password {SECRET}'),
+        )
 
     @app.post("/test/login")
     async def login(form: LoginForm) -> dict[str, str]:
@@ -58,6 +68,17 @@ async def test_500_never_exposes_exception_or_stack_trace_even_in_debug(
     assert response.status_code == 500
     assert response.headers["content-type"] == "application/json"
     for leaked in (SECRET, "RuntimeError", "Traceback", "postgresql", ".py"):
+        assert leaked not in response.text
+
+
+async def test_database_errors_are_never_returned_to_clients(
+    dev_client: httpx.AsyncClient,
+) -> None:
+    response = await dev_client.get("/test/database-error")
+
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "internal_error"
+    for leaked in (SECRET, "OperationalError", "SELECT", "users", "db.internal", "example.com"):
         assert leaked not in response.text
 
 
@@ -92,7 +113,9 @@ async def test_readiness_failure_does_not_expose_error_details(app: FastAPI) -> 
 async def test_api_docs_are_disabled_in_production(
     make_settings: SettingsFactory, path: str
 ) -> None:
-    app = create_app(make_settings(environment="production"))
+    app = create_app(
+        make_settings(environment="production", database_url=PLACEHOLDER_DATABASE_URL)
+    )
 
     async with client_for(app) as client:
         response = await client.get(path)
@@ -101,7 +124,9 @@ async def test_api_docs_are_disabled_in_production(
 
 
 async def test_root_hides_docs_link_in_production(make_settings: SettingsFactory) -> None:
-    app = create_app(make_settings(environment="production"))
+    app = create_app(
+        make_settings(environment="production", database_url=PLACEHOLDER_DATABASE_URL)
+    )
 
     async with client_for(app) as client:
         assert (await client.get("/")).json()["docs_url"] is None

@@ -1,15 +1,22 @@
 """Helpers shared by the test suite."""
 
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from dotenv import dotenv_values
 from fastapi import FastAPI
 
-from app.core.config import Settings
+from app.core.config import PROJECT_ROOT, Settings, parse_database_url
 
 SettingsFactory = Callable[..., Settings]
+
+# Production settings require a database URL. Tests that only need valid
+# production settings use this placeholder: ".invalid" is a reserved domain
+# that never resolves, and no connection is made unless the app starts up.
+PLACEHOLDER_DATABASE_URL = "postgresql+psycopg://aegisrag:placeholder@db.invalid:5432/aegisrag"
 
 
 def isolate_settings_from_local_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -24,3 +31,62 @@ def client_for(app: FastAPI, *, raise_app_exceptions: bool = True) -> httpx.Asyn
     """HTTPX client that sends requests straight to the ASGI application."""
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions)
     return httpx.AsyncClient(transport=transport, base_url="http://testserver")
+
+
+@asynccontextmanager
+async def running(app: FastAPI) -> AsyncIterator[FastAPI]:
+    """Run the app's lifespan (start-up and shutdown) around a block.
+
+    HTTPX's ASGI transport does not run the lifespan, so tests that need the
+    database (created at start-up) wrap their requests in this.
+    """
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+# --- PostgreSQL test database -------------------------------------------------
+
+TEST_DATABASE_URL_VARIABLE = "AEGIS_TEST_DATABASE_URL"
+TEST_DATABASE_SUFFIX = "_test"
+
+
+def _local_value(name: str) -> str | None:
+    """A variable from the environment, else from the project's .env file."""
+    value = os.environ.get(name)
+    if value is None:
+        value = dotenv_values(PROJECT_ROOT / ".env").get(name)
+    return value or None
+
+
+def load_test_database_url() -> str | None:
+    """The test database URL, or None if PostgreSQL tests are not configured.
+
+    Read once, before the autouse fixture hides AEGIS_* variables from the
+    application under test. Only this one key is read from .env.
+    """
+    raw_url = _local_value(TEST_DATABASE_URL_VARIABLE)
+    if raw_url is None:
+        return None
+    return require_safe_test_database_url(raw_url)
+
+
+def require_safe_test_database_url(raw_url: str) -> str:
+    """Refuse any URL that could point at a development or production database.
+
+    Error messages never include the URL itself.
+    """
+    url = parse_database_url(raw_url)
+    database_name = url.database or ""
+    if not database_name.endswith(TEST_DATABASE_SUFFIX):
+        raise ValueError(
+            f"{TEST_DATABASE_URL_VARIABLE} must name a database ending in "
+            f"'{TEST_DATABASE_SUFFIX}'; refusing to run tests against '{database_name}'"
+        )
+    app_url = _local_value("AEGIS_DATABASE_URL")
+    if app_url is not None:
+        app = parse_database_url(app_url)
+        if (app.host, app.port, app.database) == (url.host, url.port, url.database):
+            raise ValueError(
+                f"{TEST_DATABASE_URL_VARIABLE} must not point at the application database"
+            )
+    return raw_url

@@ -2,15 +2,15 @@
 
 A readiness check is an async callable that returns normally when its
 dependency is usable and raises an exception when it is not. Checks are
-registered by name on ``app.state.readiness_checks`` in the application
-factory, for example::
+registered by name on ``app.state.readiness_checks``, for example::
 
-    app.state.readiness_checks["postgres"] = check_postgres
+    app.state.readiness_checks["postgres"] = database.check_readiness
 
-Current behaviour: PostgreSQL, ChromaDB and Ollama are not integrated yet,
-so no checks are registered. Readiness therefore only confirms that the
-application started with valid configuration, and the response's ``checks``
-object is empty. It never reports a dependency as healthy without checking it.
+Current behaviour: when a database is configured, the application lifespan
+registers a "postgres" check (``SELECT 1``, run in a worker thread).
+ChromaDB and Ollama are not integrated yet. Without a database the
+``checks`` object is empty. A dependency is never reported as healthy
+without being checked.
 """
 
 import asyncio
