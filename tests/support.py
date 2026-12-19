@@ -122,7 +122,7 @@ def alembic_config(database_url: str) -> Config:
 # a fresh migration, so tests always see what the migration really produced
 # (not a copy rebuilt from app.security.permissions, which would hide drift).
 SEED_TABLES = (PermissionRecord.__table__, Role.__table__, RolePermission.__table__)
-PER_TEST_TABLES = ("users", "user_roles", "refresh_tokens")
+PER_TEST_TABLES = ("users", "user_roles", "refresh_tokens", "documents", "document_permissions")
 
 SeedSnapshot = dict[str, list[dict[str, object]]]
 
