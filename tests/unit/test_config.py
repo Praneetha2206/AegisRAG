@@ -1,0 +1,284 @@
+"""Unit tests for app.core.config.
+
+Tests must never depend on the developer's own .env file or shell
+environment. The autouse ``isolated_settings`` fixture guarantees this for
+every test by:
+
+* removing AEGIS_* variables from the environment,
+* pointing the class-level ``env_file`` at nothing, so ``Settings()`` and
+  ``get_settings()`` ignore the real project .env file,
+* clearing the ``get_settings()`` cache before and after the test.
+
+``monkeypatch`` restores both the environment and ``model_config`` when each
+test ends, so production behaviour is untouched outside the tests.
+"""
+
+import os
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import PROJECT_ROOT, Environment, Settings, get_settings
+
+# Captured at import time, before any fixture runs: the .env path that
+# production code uses.
+PRODUCTION_ENV_FILE = Settings.model_config.get("env_file")
+
+
+def isolate_settings_from_local_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop Settings from reading AEGIS_* variables or the project's .env file."""
+    for name in list(os.environ):
+        if name.upper().startswith("AEGIS_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Run every test without the developer's environment or .env file."""
+    isolate_settings_from_local_env(monkeypatch)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def make_settings(**overrides: object) -> Settings:
+    """Build Settings from defaults and environment only, ignoring any .env file."""
+    return Settings(_env_file=None, **overrides)
+
+
+# --- Defaults ---------------------------------------------------------------
+
+
+def test_defaults() -> None:
+    settings = make_settings()
+
+    assert settings.app_name == "AegisRAG"
+    assert settings.environment is Environment.DEVELOPMENT
+    assert settings.api_version == "v1"
+    assert settings.debug is False
+    assert settings.api_prefix == "/api/v1"
+
+
+# --- Environment variable overrides ------------------------------------------
+
+
+def test_environment_variables_override_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AEGIS_APP_NAME", "AegisRAG Test")
+    monkeypatch.setenv("AEGIS_ENVIRONMENT", "production")
+    monkeypatch.setenv("AEGIS_API_VERSION", "v2")
+    monkeypatch.setenv("AEGIS_DEBUG", "false")
+
+    settings = make_settings()
+
+    assert settings.app_name == "AegisRAG Test"
+    assert settings.environment is Environment.PRODUCTION
+    assert settings.api_version == "v2"
+    assert settings.debug is False
+    assert settings.api_prefix == "/api/v2"
+
+
+def test_variable_names_are_case_insensitive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("aegis_debug", "true")
+
+    assert make_settings().debug is True
+
+
+def test_unprefixed_variables_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEBUG", "true")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+
+    settings = make_settings()
+
+    assert settings.debug is False
+    assert settings.environment is Environment.DEVELOPMENT
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [("true", True), ("1", True), ("yes", True), ("false", False), ("0", False), ("no", False)],
+)
+def test_debug_accepts_common_boolean_strings(
+    monkeypatch: pytest.MonkeyPatch, raw_value: str, expected: bool
+) -> None:
+    monkeypatch.setenv("AEGIS_DEBUG", raw_value)
+
+    assert make_settings().debug is expected
+
+
+def test_app_name_is_stripped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AEGIS_APP_NAME", "  AegisRAG  ")
+
+    assert make_settings().app_name == "AegisRAG"
+
+
+# --- .env file loading ------------------------------------------------------
+
+
+def test_values_are_loaded_from_env_file(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("AEGIS_APP_NAME=FromFile\nAEGIS_DEBUG=true\n", encoding="utf-8")
+
+    settings = Settings(_env_file=env_file)
+
+    assert settings.app_name == "FromFile"
+    assert settings.debug is True
+
+
+def test_environment_variables_take_precedence_over_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("AEGIS_APP_NAME=FromFile\n", encoding="utf-8")
+    monkeypatch.setenv("AEGIS_APP_NAME", "FromEnvironment")
+
+    assert Settings(_env_file=env_file).app_name == "FromEnvironment"
+
+
+def test_unrelated_keys_in_env_file_are_ignored(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("POSTGRES_PASSWORD=not-used-here\nAEGIS_APP_NAME=X\n", encoding="utf-8")
+
+    settings = Settings(_env_file=env_file)
+
+    assert settings.app_name == "X"
+    assert "not-used-here" not in repr(settings)
+
+
+def test_missing_env_file_falls_back_to_defaults(tmp_path: Path) -> None:
+    settings = Settings(_env_file=tmp_path / "does-not-exist.env")
+
+    assert settings.app_name == "AegisRAG"
+
+
+def test_env_example_template_is_valid() -> None:
+    """The committed template must always produce valid settings."""
+    settings = Settings(_env_file=PROJECT_ROOT / ".env.example")
+
+    assert settings.environment is Environment.DEVELOPMENT
+    assert settings.api_version == "v1"
+
+
+# --- Invalid configuration --------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["staging", "prod", ""])
+def test_unknown_environment_is_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("AEGIS_ENVIRONMENT", value)
+
+    with pytest.raises(ValidationError, match="environment"):
+        make_settings()
+
+
+@pytest.mark.parametrize("value", ["maybe", "2", "enabled"])
+def test_non_boolean_debug_is_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("AEGIS_DEBUG", value)
+
+    with pytest.raises(ValidationError, match="debug"):
+        make_settings()
+
+
+@pytest.mark.parametrize("value", ["1", "V1", "v0", "v1.0", "version1", "v", "/v1"])
+def test_malformed_api_version_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("AEGIS_API_VERSION", value)
+
+    with pytest.raises(ValidationError, match="api_version"):
+        make_settings()
+
+
+@pytest.mark.parametrize("value", ["", "   ", "x" * 101])
+def test_invalid_app_name_is_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("AEGIS_APP_NAME", value)
+
+    with pytest.raises(ValidationError, match="app_name"):
+        make_settings()
+
+
+def test_debug_is_rejected_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AEGIS_ENVIRONMENT", "production")
+    monkeypatch.setenv("AEGIS_DEBUG", "true")
+
+    with pytest.raises(ValidationError, match="debug must be disabled"):
+        make_settings()
+
+
+# --- Immutability and caching -----------------------------------------------
+
+
+def test_settings_are_immutable() -> None:
+    settings = make_settings()
+
+    with pytest.raises(ValidationError):
+        settings.debug = True  # type: ignore[misc]
+
+
+def test_get_settings_returns_cached_instance() -> None:
+    assert get_settings() is get_settings()
+
+
+def test_get_settings_cache_can_be_cleared(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = get_settings()
+    get_settings.cache_clear()
+    monkeypatch.setenv("AEGIS_APP_NAME", "Reloaded")
+
+    second = get_settings()
+
+    assert second is not first
+    assert second.app_name == "Reloaded"
+
+
+# --- Production .env loading and test isolation -------------------------------
+
+
+def test_production_settings_load_the_project_env_file() -> None:
+    """Outside the tests, Settings reads <project root>/.env."""
+    assert PRODUCTION_ENV_FILE == PROJECT_ROOT / ".env"
+
+
+def test_get_settings_reads_the_configured_env_file(tmp_path: Path) -> None:
+    """get_settings() uses the class-level env_file, as it does in production."""
+    local_env = tmp_path / ".env"
+    local_env.write_text("AEGIS_APP_NAME=FromConfiguredFile\n", encoding="utf-8")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(Settings.model_config, "env_file", local_env)
+        get_settings.cache_clear()
+
+        assert get_settings().app_name == "FromConfiguredFile"
+
+    get_settings.cache_clear()
+
+
+def test_invalid_local_env_file_cannot_interfere(tmp_path: Path) -> None:
+    """A broken developer .env breaks get_settings() unless the tests isolate it."""
+    invalid_env = tmp_path / ".env"
+    invalid_env.write_text(
+        "AEGIS_ENVIRONMENT=staging\nAEGIS_DEBUG=maybe\nAEGIS_API_VERSION=1.0\n",
+        encoding="utf-8",
+    )
+    config_before = Settings.model_config.get("env_file")
+
+    with pytest.MonkeyPatch.context() as patch:
+        # Without isolation: get_settings() reads the broken file and fails.
+        patch.setitem(Settings.model_config, "env_file", invalid_env)
+        get_settings.cache_clear()
+        with pytest.raises(ValidationError):
+            get_settings()
+
+        # With the same isolation the autouse fixture applies to every test,
+        # the broken file is ignored and the defaults are used.
+        isolate_settings_from_local_env(patch)
+        get_settings.cache_clear()
+        settings = get_settings()
+
+        assert settings.environment is Environment.DEVELOPMENT
+        assert settings.debug is False
+        assert settings.api_version == "v1"
+
+    # Leaving the context restores the previous configuration.
+    assert Settings.model_config.get("env_file") == config_before
+    get_settings.cache_clear()
