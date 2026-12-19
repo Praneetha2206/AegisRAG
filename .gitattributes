@@ -1,0 +1,24 @@
+# Line-ending policy for AegisRAG.
+#
+# The application runs in Linux containers, where CRLF line endings break
+# shell scripts and can confuse other tools. Store and check out text files
+# with LF everywhere, and keep CRLF only for Windows-only script formats.
+
+# Default: detect text files and normalize them to LF.
+* text=auto eol=lf
+
+# Windows-only scripts must keep CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files: never normalize line endings or show text diffs.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.docx binary
+*.xlsx binary
+*.zip binary

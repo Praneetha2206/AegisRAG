@@ -30,11 +30,13 @@ htmlcov/
 *.db
 *.sqlite3
 
-# Uploaded documents
+# Uploaded documents (keep the folder, never the contents)
 data/uploads/*
+!data/uploads/.gitkeep
 
-# Vector database
-data/chroma/
+# Vector database (keep the folder, never the contents)
+data/chroma/*
+!data/chroma/.gitkeep
 
 # OS files
 .DS_Store

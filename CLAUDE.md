@@ -92,10 +92,13 @@ AegisRAG/
 │   └── workflows/
 │
 ├── .env.example
+├── .gitattributes
 ├── .gitignore
 ├── CLAUDE.md
 ├── docker-compose.yml
+├── pyproject.toml
 ├── requirements.txt
+├── requirements-dev.txt
 └── README.md
 ```
 
@@ -480,11 +483,11 @@ Project foundation:
 - [x] `.gitignore` configured.
 - [x] GitHub repository created.
 - [x] Initial project commit pushed.
+- [x] Foundational dependencies reviewed: runtime packages in `requirements.txt`, development and test packages in `requirements-dev.txt`.
 
 Pending:
 
 - [ ] Finalize CLAUDE.md.
-- [ ] Review foundational dependencies.
 - [ ] Implement initial FastAPI application.
 - [ ] Implement initial API endpoint.
 - [ ] Add initial automated tests.

@@ -1,0 +1,20 @@
+# Project tool configuration.
+# Dependencies are managed in requirements.txt and requirements-dev.txt.
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+# Make the `app` package importable from tests without installing it.
+pythonpath = ["."]
+addopts = [
+    # importlib mode allows test files with the same name in different
+    # folders (for example tests/unit/test_health.py and
+    # tests/integration/test_health.py) without __init__.py files.
+    "--import-mode=importlib",
+    # Summarize skipped, failed and errored tests at the end of a run.
+    "-ra",
+    # Fail on unregistered markers and unknown config keys instead of
+    # silently ignoring typos.
+    "--strict-markers",
+    "--strict-config",
+]
