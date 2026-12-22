@@ -51,6 +51,21 @@ _PLACEHOLDER_SECRET_MARKERS = ("change-me", "changeme", "placeholder", "example"
 ARGON2_MIN_PRODUCTION_MEMORY_KIB = 19_456
 ARGON2_MIN_PRODUCTION_TIME_COST = 2
 
+MEBIBYTE = 1024 * 1024
+
+# An HTTP(S) service URL: scheme, host, optional port, no path, no query, no
+# credentials. Keeps secrets out of URLs and makes the URL safe to log.
+_SERVICE_URL_PATTERN = r"^https?://[A-Za-z0-9._-]+(:[0-9]{1,5})?$"
+# Model and collection names (Ollama tags such as "qwen3:4b").
+_MODEL_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$"
+
+
+class InjectionPolicy(StrEnum):
+    """What to do with a retrieved chunk that looks like instructions."""
+
+    EXCLUDE = "exclude"  # leave it out of the prompt (default)
+    ANNOTATE = "annotate"  # keep it, marked as suspicious, inside the data block
+
 
 def parse_database_url(raw_url: str) -> URL:
     """Parse and check a PostgreSQL URL without ever echoing it.
@@ -170,6 +185,124 @@ class Settings(BaseSettings):
     # (in-process limit; production should also limit at the reverse proxy).
     auth_rate_limit_per_minute: Annotated[int, Field(ge=1, le=10_000)] = 20
 
+    # --- Document ingestion -------------------------------------------------
+    # Where uploaded files are stored (local filesystem storage). Files are
+    # named by random keys, never by their original names. Must not be
+    # served by a web server: content is only available through the API,
+    # after an access check.
+    upload_dir: Path = PROJECT_ROOT / "data" / "uploads"
+    # Largest accepted file. The request is refused before it is read when
+    # its Content-Length is larger; bodies without one (chunked) are counted
+    # while they are received and cut off at the limit.
+    max_upload_bytes: Annotated[int, Field(ge=1024, le=512 * MEBIBYTE)] = 25 * MEBIBYTE
+    # Process uploads in the API process right after the response. Disable
+    # when a separate worker runs ``python -m scripts.ingestion process``.
+    ingestion_auto_process: bool = True
+    # A document stuck in "processing" longer than this (for example after
+    # a crash) may be claimed again.
+    ingestion_lease_seconds: Annotated[int, Field(ge=30, le=86_400)] = 600
+    # Time limit for extracting one document's text, checked between pages
+    # and parser blocks (it cannot interrupt a single parser call). Must be
+    # shorter than the lease, so a slow document fails before another
+    # worker would claim it again.
+    extraction_timeout_seconds: Annotated[int, Field(ge=1, le=86_400)] = 120
+    # Longest an upload transaction may stay open, enforced by PostgreSQL
+    # (transaction_timeout, PostgreSQL 17 or later). Bounds the window in
+    # which a stored file is not yet referenced by a committed row, so the
+    # orphan clean-up can tell abandoned files from uploads in progress.
+    upload_transaction_timeout_seconds: Annotated[int, Field(ge=5, le=1_800)] = 300
+    # Extraction limits, against oversized and decompression-bomb files.
+    pdf_max_pages: Annotated[int, Field(ge=1, le=100_000)] = 2_000
+    extracted_text_max_chars: Annotated[int, Field(ge=1_000, le=100_000_000)] = 5_000_000
+    # DOCX files are ZIP archives: limit on the decompressed main document.
+    docx_max_uncompressed_bytes: Annotated[
+        int, Field(ge=MEBIBYTE, le=1024 * MEBIBYTE)
+    ] = 100 * MEBIBYTE
+    # Chunking, in characters. The overlap repeats the end of one chunk at
+    # the start of the next, so a sentence cut at a boundary stays findable.
+    chunk_size_chars: Annotated[int, Field(ge=100, le=20_000)] = 1_000
+    chunk_overlap_chars: Annotated[int, Field(ge=0, le=10_000)] = 150
+
+    # --- Ollama (embeddings and generation) --------------------------------
+    # Base URL of the Ollama server, for example http://127.0.0.1:11434.
+    # Unset: no embeddings and no generation (documents are chunked but not
+    # indexed, and the query endpoints answer 503). Required in production.
+    ollama_base_url: Annotated[str, Field(pattern=_SERVICE_URL_PATTERN)] | None = None
+    ollama_connect_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 5
+    # Read timeouts: embedding one batch, generating one answer (CPU-only
+    # generation with qwen3:4b takes 10-60 seconds).
+    ollama_embed_timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 60
+    ollama_generate_timeout_seconds: Annotated[float, Field(gt=0, le=1_800)] = 180
+
+    # --- Embeddings ---------------------------------------------------------
+    embedding_model: Annotated[str, Field(pattern=_MODEL_NAME_PATTERN)] = "nomic-embed-text"
+    # Must match the model; every vector is checked against it.
+    embedding_dimensions: Annotated[int, Field(ge=8, le=8_192)] = 768
+    # Optional Ollama model digest (sha256, as ``ollama list`` shows its
+    # start). When set, the embedder refuses to work with any other build of
+    # the model, and the digest becomes part of the model identifier, so
+    # re-pulling a changed model forces a re-index instead of mixing vectors.
+    embedding_model_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{12,64}$")] | None = None
+    # Task prefixes the model was trained with (nomic-embed-text uses these).
+    embedding_document_prefix: Annotated[str, Field(max_length=100)] = "search_document: "
+    embedding_query_prefix: Annotated[str, Field(max_length=100)] = "search_query: "
+    embedding_batch_size: Annotated[int, Field(ge=1, le=512)] = 32
+    # Longest text sent to the model; longer input is refused, never cut.
+    embedding_max_input_chars: Annotated[int, Field(ge=100, le=100_000)] = 6_000
+    # Retries of one request after a connection error, timeout or 5xx.
+    embedding_max_retries: Annotated[int, Field(ge=0, le=10)] = 3
+
+    # --- ChromaDB -------------------------------------------------------------
+    # Base URL of the Chroma server (v2 API). Chroma 1.x has no built-in
+    # authentication: keep it on a private network, never publish its port.
+    # Unset: indexing and retrieval are disabled.
+    chroma_url: Annotated[str, Field(pattern=_SERVICE_URL_PATTERN)] | None = None
+    chroma_tenant: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")] = "default_tenant"
+    chroma_database: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")] = "default_database"
+    # The collection name is this prefix plus a hash of the embedding model.
+    chroma_collection_prefix: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{2,40}$")] = "aegisrag_chunks"
+    chroma_timeout_seconds: Annotated[float, Field(gt=0, le=300)] = 15
+
+    # --- Retrieval --------------------------------------------------------------
+    retrieval_top_k: Annotated[int, Field(ge=1, le=50)] = 5
+    retrieval_max_top_k: Annotated[int, Field(ge=1, le=50)] = 20
+    # Candidates fetched per requested result, so results discarded by the
+    # checks do not leave the answer short.
+    retrieval_candidate_multiplier: Annotated[int, Field(ge=1, le=20)] = 3
+    # Cosine distance (0 = same direction, 2 = opposite); worse is dropped.
+    retrieval_max_distance: Annotated[float, Field(gt=0, le=2)] = 0.55
+    # Document IDs per vector-store query filter (larger sets are split).
+    retrieval_filter_batch_size: Annotated[int, Field(ge=1, le=5_000)] = 500
+
+    # --- Generation ---------------------------------------------------------
+    llm_model: Annotated[str, Field(pattern=_MODEL_NAME_PATTERN)] = "qwen3:4b"
+    llm_temperature: Annotated[float, Field(ge=0, le=2)] = 0.1
+    # Token budget for one answer, including the model's hidden reasoning.
+    llm_max_output_tokens: Annotated[int, Field(ge=64, le=32_768)] = 2_048
+    # Model context window (Ollama num_ctx).
+    llm_context_tokens: Annotated[int, Field(ge=1_024, le=131_072)] = 8_192
+    # Retrieved text placed in one prompt, at most.
+    llm_max_context_chars: Annotated[int, Field(ge=500, le=200_000)] = 12_000
+    # Longest answer returned; longer output is cut and marked incomplete.
+    answer_max_chars: Annotated[int, Field(ge=200, le=100_000)] = 6_000
+    # Simultaneous generations per process, and how long a request waits for
+    # a free slot before it is refused with 503.
+    llm_max_concurrency: Annotated[int, Field(ge=1, le=64)] = 2
+    llm_queue_timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 30
+    question_max_chars: Annotated[int, Field(ge=10, le=10_000)] = 2_000
+    # Questions per user per minute (in-process; also limit at the proxy).
+    query_rate_limit_per_minute: Annotated[int, Field(ge=1, le=10_000)] = 10
+    injection_policy: InjectionPolicy = InjectionPolicy.EXCLUDE
+
+    # --- Worker -------------------------------------------------------------
+    worker_poll_interval_seconds: Annotated[float, Field(gt=0, le=3_600)] = 5
+    worker_batch_size: Annotated[int, Field(ge=1, le=1_000)] = 10
+    # Documents whose indexing failed for a temporary reason (embedding or
+    # vector store unavailable) are retried automatically, this often and
+    # after this delay.
+    indexing_max_attempts: Annotated[int, Field(ge=1, le=100)] = 5
+    indexing_retry_delay_seconds: Annotated[int, Field(ge=1, le=86_400)] = 120
+
     @field_validator("jwt_secret_key")
     @classmethod
     def _check_jwt_secret(cls, value: SecretStr | None) -> SecretStr | None:
@@ -229,6 +362,43 @@ class Settings(BaseSettings):
     def _check_refresh_lifetimes(self) -> Self:
         if self.refresh_token_ttl_days > self.refresh_session_max_days:
             raise ValueError("refresh_token_ttl_days cannot exceed refresh_session_max_days")
+        return self
+
+    @model_validator(mode="after")
+    def _check_ingestion_timing(self) -> Self:
+        if self.extraction_timeout_seconds >= self.ingestion_lease_seconds:
+            raise ValueError("extraction_timeout_seconds must be shorter than ingestion_lease_seconds")
+        return self
+
+    @model_validator(mode="after")
+    def _require_rag_services_in_production(self) -> Self:
+        # In production "ready" must always mean "indexed and searchable".
+        if self.environment is Environment.PRODUCTION and (
+            self.ollama_base_url is None or self.chroma_url is None
+        ):
+            raise ValueError("ollama_base_url and chroma_url are required when environment is 'production'")
+        return self
+
+    @model_validator(mode="after")
+    def _check_rag_limits(self) -> Self:
+        if self.chunk_size_chars > self.embedding_max_input_chars:
+            raise ValueError("chunk_size_chars cannot exceed embedding_max_input_chars")
+        if self.retrieval_top_k > self.retrieval_max_top_k:
+            raise ValueError("retrieval_top_k cannot exceed retrieval_max_top_k")
+        if self.llm_max_context_chars < self.chunk_size_chars:
+            raise ValueError("llm_max_context_chars must hold at least one chunk")
+        return self
+
+    @property
+    def rag_enabled(self) -> bool:
+        """Indexing, retrieval and generation are configured."""
+        return self.ollama_base_url is not None and self.chroma_url is not None
+
+    @model_validator(mode="after")
+    def _check_chunking(self) -> Self:
+        # Each chunk must advance by at least half its size.
+        if self.chunk_overlap_chars > self.chunk_size_chars // 2:
+            raise ValueError("chunk_overlap_chars cannot exceed half of chunk_size_chars")
         return self
 
     @property

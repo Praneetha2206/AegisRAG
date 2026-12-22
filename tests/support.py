@@ -30,6 +30,9 @@ TEST_JWT_SECRET = "tEsT-only-kEy_9f3K2pQ7vX1mZ8rL4wN6bH0cY5jD"
 PRODUCTION_REQUIRED: dict[str, str] = {
     "database_url": PLACEHOLDER_DATABASE_URL,
     "jwt_secret_key": TEST_JWT_SECRET,
+    # Placeholders only: settings never connect while being validated.
+    "ollama_base_url": "http://ollama.invalid:11434",
+    "chroma_url": "http://chroma.invalid:8000",
 }
 
 
@@ -56,6 +59,30 @@ async def running(app: FastAPI) -> AsyncIterator[FastAPI]:
     """
     async with app.router.lifespan_context(app):
         yield app
+
+
+# --- ChromaDB and Ollama test services ---------------------------------------
+
+TEST_CHROMA_URL_VARIABLE = "AEGIS_TEST_CHROMA_URL"
+TEST_OLLAMA_URL_VARIABLE = "AEGIS_TEST_OLLAMA_URL"
+# Every collection a test creates starts with this and is dropped by the
+# test, so a misconfigured URL still cannot touch application collections
+# (whose prefix is "aegisrag_chunks" unless configured otherwise).
+TEST_COLLECTION_PREFIX = "aegistest"
+
+
+def load_test_chroma_url() -> str | None:
+    """The test Chroma server (docker compose service ``chroma-test``)."""
+    url = _local_value(TEST_CHROMA_URL_VARIABLE)
+    if url is not None and url == _local_value("AEGIS_CHROMA_URL"):
+        raise ValueError(f"{TEST_CHROMA_URL_VARIABLE} must not point at the application's Chroma server")
+    return url
+
+
+def load_test_ollama_url() -> str | None:
+    """An Ollama server for tests that need the real models. Tests only read
+    from it (embeddings and generation); the local instance may be used."""
+    return _local_value(TEST_OLLAMA_URL_VARIABLE)
 
 
 # --- PostgreSQL test database -------------------------------------------------
@@ -122,7 +149,15 @@ def alembic_config(database_url: str) -> Config:
 # a fresh migration, so tests always see what the migration really produced
 # (not a copy rebuilt from app.security.permissions, which would hide drift).
 SEED_TABLES = (PermissionRecord.__table__, Role.__table__, RolePermission.__table__)
-PER_TEST_TABLES = ("users", "user_roles", "refresh_tokens", "documents", "document_permissions")
+PER_TEST_TABLES = (
+    "users",
+    "user_roles",
+    "refresh_tokens",
+    "documents",
+    "document_permissions",
+    "document_sources",
+    "document_chunks",
+)
 
 SeedSnapshot = dict[str, list[dict[str, object]]]
 

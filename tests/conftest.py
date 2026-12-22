@@ -11,6 +11,7 @@ other database is ever substituted.
 """
 
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 
 import httpx
 import pytest
@@ -22,12 +23,16 @@ from app.core.config import Settings, get_settings, parse_database_url
 from app.db.session import Database
 from app.main import create_app
 from tests.support import (
+    TEST_CHROMA_URL_VARIABLE,
     TEST_DATABASE_URL_VARIABLE,
+    TEST_OLLAMA_URL_VARIABLE,
     SettingsFactory,
     alembic_config,
     client_for,
     isolate_settings_from_local_env,
+    load_test_chroma_url,
     load_test_database_url,
+    load_test_ollama_url,
     SeedSnapshot,
     reset_identity_data,
     snapshot_seed_data,
@@ -35,20 +40,26 @@ from tests.support import (
 
 try:
     TEST_DATABASE_URL = load_test_database_url()
+    TEST_CHROMA_URL = load_test_chroma_url()
 except ValueError as error:
     # Stop the whole run: an unsafe URL could point at real data.
     raise pytest.UsageError(str(error)) from None
+TEST_OLLAMA_URL = load_test_ollama_url()
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if TEST_DATABASE_URL is not None:
-        return
-    skip = pytest.mark.skip(
-        reason=f"PostgreSQL tests need {TEST_DATABASE_URL_VARIABLE} (see README, Testing)"
-    )
-    for item in items:
-        if "postgres" in item.keywords:
-            item.add_marker(skip)
+    missing = {
+        "postgres": (TEST_DATABASE_URL, TEST_DATABASE_URL_VARIABLE),
+        "chroma": (TEST_CHROMA_URL, TEST_CHROMA_URL_VARIABLE),
+        "ollama": (TEST_OLLAMA_URL, TEST_OLLAMA_URL_VARIABLE),
+    }
+    for marker, (value, variable) in missing.items():
+        if value is not None:
+            continue
+        skip = pytest.mark.skip(reason=f"{marker} tests need {variable} (see README, Testing)")
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)
@@ -67,11 +78,17 @@ def anyio_backend() -> str:
 
 
 @pytest.fixture
-def make_settings() -> SettingsFactory:
+def upload_dir(tmp_path: Path) -> Path:
+    """Per-test upload storage, so tests never write into data/uploads."""
+    return tmp_path / "uploads"
+
+
+@pytest.fixture
+def make_settings(upload_dir: Path) -> SettingsFactory:
     """Build Settings from explicit values, ignoring any .env file."""
 
     def factory(**overrides: object) -> Settings:
-        return Settings(_env_file=None, **overrides)
+        return Settings(_env_file=None, **{"upload_dir": upload_dir, **overrides})
 
     return factory
 

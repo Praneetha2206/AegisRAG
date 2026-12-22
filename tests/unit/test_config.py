@@ -59,6 +59,8 @@ def test_environment_variables_override_defaults(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("AEGIS_ENVIRONMENT", "production")
     monkeypatch.setenv("AEGIS_DATABASE_URL", PLACEHOLDER_DATABASE_URL)
     monkeypatch.setenv("AEGIS_JWT_SECRET_KEY", TEST_JWT_SECRET)
+    monkeypatch.setenv("AEGIS_OLLAMA_BASE_URL", "http://ollama.invalid:11434")
+    monkeypatch.setenv("AEGIS_CHROMA_URL", "http://chroma.invalid:8000")
     monkeypatch.setenv("AEGIS_API_VERSION", "v2")
     monkeypatch.setenv("AEGIS_DEBUG", "false")
 
@@ -325,3 +327,89 @@ def test_docs_are_disabled_in_production() -> None:
     settings = make_settings(environment="production", **PRODUCTION_REQUIRED)
 
     assert settings.docs_enabled is False
+
+
+# --- RAG services -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("missing", ["ollama_base_url", "chroma_url"])
+def test_production_requires_the_rag_services(missing: str) -> None:
+    required = dict(PRODUCTION_REQUIRED)
+    del required[missing]
+    with pytest.raises(ValidationError, match="ollama_base_url and chroma_url"):
+        make_settings(environment="production", **required)
+
+
+def test_rag_is_disabled_without_its_services() -> None:
+    assert make_settings().rag_enabled is False
+    assert make_settings(ollama_base_url="http://127.0.0.1:11434").rag_enabled is False
+    enabled = make_settings(ollama_base_url="http://127.0.0.1:11434", chroma_url="http://chroma:8000")
+    assert enabled.rag_enabled is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://user:secret@ollama:11434",  # credentials never in URLs
+        "http://ollama:11434/api",  # no path
+        "ftp://ollama:11434",
+        "http://ollama:11434?x=1",
+        "ollama:11434",
+        "http://ollama:11434/",
+    ],
+)
+def test_service_urls_are_plain_origins(url: str) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(ollama_base_url=url)
+    with pytest.raises(ValidationError):
+        make_settings(chroma_url=url)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"chunk_size_chars": 7_000, "chunk_overlap_chars": 100}, "embedding_max_input_chars"),
+        ({"retrieval_top_k": 21}, "retrieval_max_top_k"),
+        ({"llm_max_context_chars": 900}, "at least one chunk"),
+    ],
+)
+def test_rag_limits_are_consistent(overrides: dict[str, int], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        make_settings(**overrides)
+
+
+@pytest.mark.parametrize("name", ["", "-model", "model name", "a" * 101, "model;rm"])
+def test_model_names_are_validated(name: str) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(embedding_model=name)
+    with pytest.raises(ValidationError):
+        make_settings(llm_model=name)
+
+
+# --- Ingestion timing ----------------------------------------------------------------------
+
+
+def test_ingestion_timing_defaults() -> None:
+    settings = make_settings()
+    assert settings.extraction_timeout_seconds == 120
+    assert settings.upload_transaction_timeout_seconds == 300
+    assert settings.extraction_timeout_seconds < settings.ingestion_lease_seconds
+
+
+@pytest.mark.parametrize(("timeout", "lease"), [(600, 600), (601, 600), (60, 30)])
+def test_extraction_timeout_must_be_shorter_than_the_lease(timeout: int, lease: int) -> None:
+    with pytest.raises(ValidationError, match="extraction_timeout_seconds"):
+        make_settings(extraction_timeout_seconds=timeout, ingestion_lease_seconds=lease)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"extraction_timeout_seconds": 0},
+        {"upload_transaction_timeout_seconds": 4},
+        {"upload_transaction_timeout_seconds": 1801},
+    ],
+)
+def test_ingestion_timing_ranges(overrides: dict[str, int]) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(**overrides)
