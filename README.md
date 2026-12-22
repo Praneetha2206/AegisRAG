@@ -1,18 +1,19 @@
 # AegisRAG
 
 AegisRAG is a security-aware Retrieval-Augmented Generation (RAG) service. It
-will answer questions from private documents while enforcing authentication,
+answers questions from private documents while enforcing authentication,
 role-based access control and document-level permissions *inside* the
 retrieval pipeline, so that unauthorized content never reaches the language
 model.
 
-> **Status: identity and access control.** Implemented and tested: the
-> FastAPI foundation (configuration, health checks, request IDs, structured
-> logging, error handling, CORS), the PostgreSQL infrastructure, and
-> authentication, user management, role-based access control and
-> document-level access control. Documents currently hold **metadata and
-> permissions only**: document upload, text extraction, ChromaDB, embeddings,
-> Ollama and the RAG pipeline are **planned and not implemented yet**.
+> **Status: backend implemented, not production-ready.** Implemented and
+> tested: the FastAPI foundation, PostgreSQL, authentication, user
+> management, RBAC, document-level access control, document ingestion (PDF,
+> DOCX, TXT), embeddings (Ollama), the ChromaDB vector store, access-checked
+> retrieval, answer generation with citations (Ollama, Qwen3:4b), prompt
+> injection screening, an ingestion worker, the application Docker image and
+> Docker Compose deployment. Open work is listed under
+> [Limitations](#limitations-and-open-work).
 
 ## Technology stack
 
@@ -22,12 +23,18 @@ model.
 | Web framework / server | FastAPI, Uvicorn | In use |
 | Validation and settings | Pydantic, pydantic-settings | In use |
 | Testing | pytest, HTTPX | In use |
-| Relational database | PostgreSQL 18, SQLAlchemy 2.1, Psycopg 3, Alembic | In use |
-| Vector database | ChromaDB | Planned |
-| Embeddings | Sentence Transformers | Planned |
-| LLM runtime | Ollama (Qwen3:4b) | Planned |
+| Relational database | PostgreSQL 18 (17 or later required), SQLAlchemy 2.1, Psycopg 3, Alembic | In use |
+| Vector database | ChromaDB 1.5 server, used through its REST API (httpx) | In use |
+| Embeddings | Ollama, `nomic-embed-text` (768 dimensions) | In use |
+| LLM runtime | Ollama, `qwen3:4b` | In use |
 | Authentication | JWT (PyJWT, HS256), Argon2id password hashing (argon2-cffi) | In use |
-| Deployment | Docker, Docker Compose | Local PostgreSQL only; application image planned |
+| Document ingestion | pypdf (PDF), standard library (DOCX, TXT), python-multipart (uploads) | In use |
+| Deployment | Docker, Docker Compose | In use (API, worker, migrations, PostgreSQL, Chroma; Ollama optional) |
+
+Sentence Transformers and the `chromadb` Python client were the original
+plan; Windows Smart App Control blocks their compiled dependencies on the
+development machine, so embeddings come from Ollama and Chroma is used over
+HTTP. See [docs/architecture/rag-pipeline.md](docs/architecture/rag-pipeline.md).
 
 ## Project layout
 
@@ -45,35 +52,46 @@ app/
 │           ├── auth.py      Registration, login, tokens, password change
 │           ├── users.py     User administration and role assignment
 │           ├── roles.py     Roles and the permission catalogue
-│           └── documents.py Documents, document permissions, ownership
+│           ├── documents.py Documents, uploads, content, chunks, permissions, ownership
+│           └── rag.py       Search and question answering
 ├── core/
 │   ├── config.py            Settings (environment variables / .env)
 │   ├── errors.py            Consistent JSON error responses
 │   ├── logging.py           JSON logging with request IDs
-│   └── middleware.py        Request ID and request logging middleware
+│   ├── middleware.py        Request ID and request logging middleware
+│   └── storage.py           File storage interface and local implementation
 ├── db/
 │   ├── base.py              Declarative Base, naming conventions, mixins
 │   ├── session.py           Engine, pool, session factory (Database)
-│   └── models/              Users, roles, permissions, refresh tokens, documents
+│   └── models/              Users, roles, permissions, refresh tokens, documents, ingestion
+├── rag/                     Extraction, chunking, embeddings, vector store, indexing, LLM, prompts, answer validation
 ├── schemas/                 Pydantic request and response models
-├── security/                Passwords, tokens, permission catalogue, principal, rate limiter
-└── services/                Business logic: auth, sessions, users, roles, documents, document access
+├── security/                Passwords, tokens, permissions, principal, rate limiter, injection screening
+└── services/                Business logic: auth, users, roles, documents, access, ingestion, retrieval, answering
 scripts/create_admin.py      Creates or promotes an administrator
+scripts/ingestion.py         Processing, storage clean-up, index check and repair, re-indexing
+scripts/worker.py            Ingestion worker (processes and indexes until stopped)
 tests/
 ├── unit/                    Isolated component tests
 ├── integration/             In-process API tests and PostgreSQL tests
 └── security/                Information disclosure, CORS, injection tests
 migrations/                  Alembic environment and migration scripts
+docs/architecture/           Component design (document ingestion, RAG pipeline)
 docs/security/               Security design and known limitations
+data/uploads/                Uploaded files (default location; ignored by Git)
 scripts/postgres/init/       Creates the test database in the container
 alembic.ini                  Alembic configuration (contains no credentials)
-docker-compose.yml           Local PostgreSQL for development and tests
+Dockerfile                   Application image (API, worker, migrations)
+docker-compose.yml           Development services and the containerised application
+docker-compose.prod.yml      Production overrides (no database or vector-store ports)
+.github/workflows/ci.yml     Tests, migrations, image build
 ```
 
 ## Local development setup (Windows PowerShell)
 
-Prerequisites: Python 3.13, Git, Docker Desktop (for PostgreSQL) and, on
-Windows, the PostgreSQL client library (see [Windows notes](#windows-notes)).
+Prerequisites: Python 3.13, Git, Docker Desktop (PostgreSQL, Chroma),
+[Ollama](https://ollama.com) and, on Windows, the PostgreSQL client library
+(see [Windows notes](#windows-notes)).
 
 ```powershell
 git clone https://github.com/Praneetha2206/AegisRAG.git
@@ -86,6 +104,14 @@ Copy-Item .env.example .env
 
 `requirements.txt` holds runtime dependencies only; `requirements-dev.txt`
 adds the test tools.
+
+Pull the models once (about 2.8 GB) and start the local services:
+
+```powershell
+ollama pull nomic-embed-text
+ollama pull qwen3:4b
+docker compose up -d postgres chroma chroma-test
+```
 
 > Keep the project outside OneDrive or other synced folders: syncing can lock
 > or corrupt the virtual environment and local database files.
@@ -120,6 +146,16 @@ variables use the `AEGIS_` prefix. `.env` is ignored by Git; never commit it.
 | `AEGIS_PASSWORD_HASH_MAX_CONCURRENCY` | `4` | Simultaneous password hashes per process (each uses the memory above) |
 | `AEGIS_LOGIN_MAX_FAILED_ATTEMPTS`, `AEGIS_LOGIN_LOCKOUT_MINUTES` | `5`, `15` | Account lockout after consecutive failed logins |
 | `AEGIS_AUTH_RATE_LIMIT_PER_MINUTE` | `20` | Per client IP, per operation (login, registration, refresh, password change) |
+| `AEGIS_UPLOAD_DIR` | `data/uploads` (in the project) | Directory for uploaded files, created on first upload |
+| `AEGIS_MAX_UPLOAD_BYTES` | `26214400` (25 MiB) | Largest accepted file (1 KiB–512 MiB) |
+| `AEGIS_INGESTION_AUTO_PROCESS` | `true` | Process each upload in the API process right after accepting it; `false` leaves processing to `scripts/ingestion.py` |
+| `AEGIS_INGESTION_LEASE_SECONDS` | `600` | A processing claim older than this counts as abandoned and can be taken over |
+| `AEGIS_EXTRACTION_TIMEOUT_SECONDS` | `120` | Time limit for one document's text extraction, checked between pages and parser blocks (`resource_limit`); must be shorter than the lease |
+| `AEGIS_UPLOAD_TRANSACTION_TIMEOUT_SECONDS` | `300` | PostgreSQL ends an upload transaction open longer than this (`503 upload_timed_out`); the orphan clean-up relies on it (5–1800) |
+| `AEGIS_PDF_MAX_PAGES` | `2000` | PDFs with more pages fail with `too_many_pages` |
+| `AEGIS_EXTRACTED_TEXT_MAX_CHARS` | `5000000` | Documents with more text fail with `text_too_long` |
+| `AEGIS_DOCX_MAX_UNCOMPRESSED_BYTES` | `104857600` (100 MiB) | Largest uncompressed DOCX content (ZIP-bomb protection) |
+| `AEGIS_CHUNK_SIZE_CHARS`, `AEGIS_CHUNK_OVERLAP_CHARS` | `1000`, `150` | Chunk length and overlap in characters; overlap at most half the size |
 
 Generate a signing key with:
 
@@ -246,6 +282,14 @@ python -m uvicorn app.main:create_app --factory --reload --no-access-log
 The API is then available at <http://127.0.0.1:8000>, and in development the
 interactive docs at <http://127.0.0.1:8000/docs>.
 
+With `AEGIS_INGESTION_AUTO_PROCESS=true` (default) uploads are processed in
+the API process. To process them in a separate worker instead (as the
+containers do), set it to `false` and run:
+
+```powershell
+python -m scripts.worker
+```
+
 ## Authentication and access control
 
 Full design, security events and known limitations:
@@ -287,16 +331,105 @@ Full design, security events and known limitations:
   change any document's permissions and owner, but cannot read, rename or
   delete documents, or grant themselves access.
 
+## Document ingestion
+
+Design: [docs/architecture/document-ingestion.md](docs/architecture/document-ingestion.md).
+Security controls and limitations:
+[docs/security/document-ingestion.md](docs/security/document-ingestion.md).
+
+Upload a file (PowerShell 7 or later; `$token` holds an access token):
+
+```powershell
+$headers = @{ Authorization = "Bearer $token" }
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/documents/upload `
+  -Headers $headers -Form @{ file = Get-Item .\handbook.pdf; title = "Employee handbook" }
+```
+
+* Accepted: `.pdf`, `.docx` and UTF-8 `.txt`, up to `AEGIS_MAX_UPLOAD_BYTES`.
+  The file must really be of the type its name and media type claim.
+  Encrypted files and legacy `.doc` are refused. Requests declaring a
+  larger `Content-Length` are refused before anything is read; chunked
+  uploads are accepted and cut off with `413` at the limit.
+* The response is `202 Accepted` with the new document; its `ingestion`
+  object shows `status`: `pending`, then `processing`, then `ready` or
+  `failed` (with an `error_code` and an explanation). Poll
+  `GET /api/v1/documents/{id}`.
+* `ready` documents have text chunks: `GET /api/v1/documents/{id}/chunks`.
+  A `failed` document can be retried with `POST /api/v1/documents/{id}/processing`.
+* The uploader owns the document; sharing works as for every document.
+  Uploading the same file twice is refused (`409 duplicate_document`).
+* Deleting the document deletes its file and chunks.
+
+Maintenance (run on a schedule in production):
+
+```powershell
+python -m scripts.ingestion process
+python -m scripts.ingestion clean-storage
+```
+
+`process` handles documents still waiting (for example after a restart);
+`clean-storage` removes stored files that no document refers to, older than
+24 hours. It never touches an upload in progress: PostgreSQL ends upload
+transactions after `AEGIS_UPLOAD_TRANSACTION_TIMEOUT_SECONDS`, and the
+clean-up refuses ages below that (PostgreSQL 17 or later is required for
+this).
+
+## Search and questions
+
+Design: [docs/architecture/rag-pipeline.md](docs/architecture/rag-pipeline.md).
+Security controls and limitations:
+[docs/security/rag-pipeline.md](docs/security/rag-pipeline.md).
+
+With `AEGIS_OLLAMA_BASE_URL` and `AEGIS_CHROMA_URL` set, processing also
+embeds the chunks and stores them in Chroma; a document is `ready` (with
+`indexed_at`) only when its vectors are stored and verified. Then:
+
+```powershell
+$headers = @{ Authorization = "Bearer $token" }
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/query -Headers $headers `
+  -ContentType "application/json" -Body '{"question": "How much is reimbursed for a hotel night?"}'
+```
+
+The response has a `status` (`answered`, `insufficient_context`,
+`uncertain`, `no_context`, `refused`), the `answer` with labels such as
+`[S1]`, and `citations` (document, chunk, pages) for each label used.
+`POST /api/v1/search` with `{"query": "..."}` returns the matching chunks
+instead. Both accept `top_k` and `document_ids`, search only documents the
+caller can read, and need `documents:query`.
+
+The first question after a start is slow while Ollama loads the models; on
+a CPU a typical answer takes 10 to 60 seconds.
+
+Index maintenance:
+
+```powershell
+python -m scripts.ingestion check-index
+python -m scripts.ingestion check-index --repair
+python -m scripts.ingestion requeue-outdated
+```
+
+`check-index` compares Chroma with PostgreSQL (exit code 2 when they
+differ); `--repair` removes stray vectors and queues the affected documents.
+After changing the embedding model, `requeue-outdated` queues every
+document for re-indexing.
+
 ## Running the tests
 
 ```powershell
 python -m pytest
 ```
 
-The tests need no running server, vector store or LLM. They ignore your
-`.env` file and any `AEGIS_*` environment variables, with one exception: the
-PostgreSQL tests (marker `postgres`) read `AEGIS_TEST_DATABASE_URL` from the
-environment or `.env` and run against that real database.
+The tests need no running server, vector store or LLM: those are replaced
+by in-memory fakes. They ignore your `.env` file and any `AEGIS_*`
+environment variables, with three exceptions, each opt-in:
+
+| Marker | Variable | Runs against |
+|---|---|---|
+| `postgres` | `AEGIS_TEST_DATABASE_URL` | The test database (`aegisrag_test`) |
+| `chroma` | `AEGIS_TEST_CHROMA_URL` (`http://127.0.0.1:8011`) | The in-memory `chroma-test` container, never the development Chroma |
+| `ollama` | `AEGIS_TEST_OLLAMA_URL` (`http://127.0.0.1:11434`) | Local Ollama with both models (about 2 minutes) |
+
+Tests whose variable is unset are skipped and listed as skipped.
 
 * Start the container first (`docker compose up -d postgres`).
 * The database name must end in `_test`, and it must differ from
@@ -316,6 +449,14 @@ python -m pytest tests/integration
 python -m pytest tests/security
 python -m pytest -m postgres          # PostgreSQL tests only
 python -m pytest -m "not postgres"    # everything else
+```
+
+All real-service tests:
+
+```powershell
+$env:AEGIS_TEST_CHROMA_URL = "http://127.0.0.1:8011"
+$env:AEGIS_TEST_OLLAMA_URL = "http://127.0.0.1:11434"
+python -m pytest -W error::Warning
 ```
 
 ## Available endpoints
@@ -354,15 +495,26 @@ Documents (`/api/v1/documents`; "level" is the caller's access to that document)
 
 | Method | Path | Required |
 |---|---|---|
-| POST | *(collection)*: create | `documents:create` |
+| POST | *(collection)*: create (metadata only) | `documents:create` |
+| POST | `/upload` (multipart: `file`, optional `title`) | `documents:create` |
 | GET | *(collection)*: list | Lists documents the caller can read |
 | GET | `/{id}` | `read` |
 | PATCH | `/{id}` (rename) | `write` |
-| DELETE | `/{id}` | `delete` |
+| DELETE | `/{id}` (also deletes the uploaded file and chunks) | `delete` |
+| GET | `/{id}/content` (download the uploaded file) | `read` |
+| GET | `/{id}/chunks?limit=&offset=` (`ready` documents only) | `read` |
+| POST | `/{id}/processing` (retry a `failed` document) | `write` |
 | GET | `/{id}/permissions` | Owner, `admin` level or `documents:manage_any` |
 | PUT, DELETE | `/{id}/permissions/users/{user_id}`, `/{id}/permissions/roles/{role}` | Owner, `admin` level or `documents:manage_any` |
 | DELETE | `/{id}/permissions/me` | Signed in (leave a shared document) |
 | POST | `/{id}/owner` (transfer ownership) | Owner or `documents:manage_any` |
+
+Search and questions (`503 rag_unavailable` when Ollama and Chroma are not configured):
+
+| Method | Path | Required |
+|---|---|---|
+| POST | `/api/v1/search` (`query`, optional `top_k`, `document_ids`) | `documents:query`; searches readable documents only |
+| POST | `/api/v1/query` (`question`, optional `top_k`, `document_ids`) | `documents:query`; answers from readable documents only |
 
 ### Readiness: current behaviour
 
@@ -374,9 +526,10 @@ When `AEGIS_DATABASE_URL` is set, readiness runs a `postgres` check
   when PostgreSQL is down or slow. The reason goes to the server log only
   (as the exception type); no URL, host or error text is returned.
 
-Without a database URL the `checks` object is empty. ChromaDB and Ollama
-checks will be added with their integrations. Liveness never checks
-dependencies.
+With `AEGIS_CHROMA_URL` and `AEGIS_OLLAMA_BASE_URL` set, readiness also runs
+`chroma` (heartbeat) and `ollama` (version); neither loads a model. Without
+a database URL and RAG services the `checks` object is empty. Liveness never
+checks dependencies.
 
 ### Request IDs
 
@@ -423,6 +576,80 @@ entry keeps the stack frames but withholds every exception message, and adds
 application's logs, Uvicorn's `Exception in ASGI application` log and the
 connection pool's log (`app/core/exception_logging.py`). Always pass
 exceptions to the logger as `exc_info`; never format them into the message.
+
+## Deployment
+
+The image (`Dockerfile`) runs the API by default; the same image runs the
+worker (`python -m scripts.worker`) and migrations (`alembic upgrade head`).
+It runs as an unprivileged user and contains no configuration or secrets.
+
+Containerised application on one host (PostgreSQL, Chroma, migrations, API,
+worker; Ollama on the host):
+
+```powershell
+docker compose --profile app up -d --build
+docker compose ps
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/health/ready
+```
+
+* The containers run with `AEGIS_ENVIRONMENT=production` by default:
+  self-registration and the interactive docs are off. Create the first
+  administrator inside the container:
+  `docker compose --profile app run --rm api python -m scripts.create_admin --email admin@example.com`
+* The database URL is built from `POSTGRES_*` in `.env`; the password must
+  be URL-safe (for example `secrets.token_hex(24)`).
+* Ollama on the host is reached as `host.docker.internal:11434`. To run it in
+  a container instead, add `--profile ollama`, set
+  `AEGIS_CONTAINER_OLLAMA_URL=http://ollama:11434` and pull the models inside
+  it (see the comments in `docker-compose.yml`).
+* Migrations run once in the `migrate` job before the API and the worker
+  start, never inside the API.
+
+Production on a server adds the override, which publishes no PostgreSQL or
+Chroma ports and leaves out the test services:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app up -d --build
+```
+
+Put a TLS-terminating reverse proxy in front of the API (it listens on
+`127.0.0.1:8000`) and set `AEGIS_CONTAINER_CORS_ALLOWED_ORIGINS` to the
+`https://` origins of the front end. Secrets come from `.env` on the host
+(keep it readable by the deploying user only); a secrets manager is
+recommended. Back up the `postgres-data`, `chroma-data` and `uploads-data`
+volumes together; the vector store can be rebuilt from PostgreSQL
+(`requeue-outdated` after dropping the collection, or `check-index
+--repair`), PostgreSQL and the uploads cannot.
+
+### Resources
+
+| Service | CPU | Memory | Notes |
+|---|---|---|---|
+| API | 1–2 cores | 0.5–1 GB | Limit 1 GB in Compose |
+| Worker | 1–2 cores | 1–2 GB | PDF extraction of large files; limit 2 GB |
+| PostgreSQL | 1 core | 0.5–2 GB | |
+| Chroma | 1 core | Roughly 3–4 GB per million 768-dimension vectors (3 KB each plus index; estimate) | Limit 2 GB; raise it for large collections |
+| Ollama, `qwen3:4b` + `nomic-embed-text` | 4+ cores, or a GPU | ~4–6 GB RAM (CPU) or ~4 GB VRAM | The bottleneck; CPU answers take 10–60 s |
+
+Do not assume the development Ollama setup in production: a GPU host, a
+separate inference server on a private network, or a hosted model behind
+the `ChatModel` and `Embedder` interfaces are all options. Ollama and Chroma
+have no authentication of their own and must not be reachable from outside.
+
+## Limitations and open work
+
+* Not production-ready: no persistent audit table (security events go to
+  the structured log), no scheduled index check or storage clean-up, no
+  scheduled clean-up of expired refresh tokens.
+* Prompt injection is reduced, not prevented: see
+  [docs/security/rag-pipeline.md](docs/security/rag-pipeline.md).
+* Rate limits and generation concurrency are per process, in memory.
+* Text extraction runs in the worker process with a cooperative time limit,
+  not in a separate killable process (see
+  [docs/security/document-ingestion.md](docs/security/document-ingestion.md)).
+* Chroma and Ollama traffic is unauthenticated plain HTTP on the private
+  network.
+* The CI workflow is written but has not run on GitHub yet.
 
 ## Windows notes
 
@@ -490,3 +717,8 @@ Do not turn Smart App Control off to work around this.
 | `alembic` reports `AEGIS_DATABASE_URL is not set` | Set it in `.env` or the environment. |
 | Authentication endpoints return `503 auth_not_configured` | `AEGIS_JWT_SECRET_KEY` is not set. |
 | `python scripts/create_admin.py` fails with `No module named 'app'` | Run it as a module from the project root: `python -m scripts.create_admin`. |
+| `/search` or `/query` return `503 rag_unavailable` | `AEGIS_OLLAMA_BASE_URL` or `AEGIS_CHROMA_URL` is not set. |
+| `503 search_unavailable` or `generation_unavailable`; readiness shows `ollama: fail` | Ollama is not running, or a model is missing (`ollama list`; pull `nomic-embed-text` and `qwen3:4b`). |
+| Documents stay `failed` with `embedding_unavailable` or `index_unavailable` | Ollama or Chroma was down; they are retried automatically after `AEGIS_INDEXING_RETRY_DELAY_SECONDS`, or retry with `POST /api/v1/documents/{id}/processing`. |
+| Readiness shows `chroma: fail` | Start it: `docker compose up -d chroma`. |
+| Answers are `uncertain` or `insufficient_context` | No retrieved excerpt contained the answer, or the model did not cite. Check `/search` with the same text. |

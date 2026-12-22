@@ -34,15 +34,15 @@ Use the following technologies unless a change is discussed and explicitly appro
 | API Server | Uvicorn |
 | LLM Runtime | Ollama |
 | Initial LLM | Qwen3:4b |
-| Embedding Model | Sentence Transformers |
-| Vector Database | ChromaDB |
+| Embedding Model | Ollama `nomic-embed-text` (approved replacement for Sentence Transformers, whose compiled dependencies Smart App Control blocks) |
+| Vector Database | ChromaDB server, accessed through its REST API with HTTPX (the `chromadb` client needs gRPC, also blocked) |
 | Relational Database | PostgreSQL |
 | ORM and Migrations | SQLAlchemy 2.x (sync), Alembic |
 | PostgreSQL Driver | Psycopg 3 |
 | Data Validation | Pydantic |
 | Authentication | JWT |
 | Testing | Pytest |
-| HTTP Testing | HTTPX |
+| HTTP Client and Testing | HTTPX (runtime: Ollama and Chroma clients) |
 | Containerization | Docker |
 | Orchestration | Docker Compose |
 | Version Control | Git and GitHub |
@@ -518,17 +518,43 @@ Authentication, user management, RBAC and document access control (decisions D1�
 - [x] Models and migrations: users, roles, permissions (seeded catalogue; built-in `admin` and `user` roles), refresh tokens, documents, document permissions.
 - [x] RBAC with permission-based endpoint checks, no self-modification, delegation and target ceilings, last-administrator protection.
 - [x] Document ACL: owner plus user and role grants at read/write/delete/admin levels; 404 without access; administrators manage but cannot read documents (`documents:read_any` granted to no role).
-- [x] `accessible_document_ids` and `authorized_subset` (`app/services/document_access.py`) for the future retrieval pipeline. Documents currently have metadata only.
+- [x] `accessible_document_ids` and `authorized_subset` (`app/services/document_access.py`) for the future retrieval pipeline.
 - [x] Structured security events on the `aegisrag.security` logger, without personal data. No persistent audit table yet.
 - [x] `scripts/create_admin.py` for the first administrator.
 - [x] Unit, PostgreSQL integration and security tests, including IDOR, cross-user leakage and privilege-escalation tests.
+
+Document ingestion (see `docs/architecture/document-ingestion.md` and `docs/security/document-ingestion.md`):
+
+- [x] New dependencies `pypdf` (PDF text, installed without decryption support) and `python-multipart` (form parsing). DOCX is parsed with the standard library.
+- [x] Authenticated upload (`POST /api/v1/documents/upload`, `documents:create`) of PDF, DOCX and TXT: declared size checked before the body is read and every received byte counted (chunked uploads included), extension, media type, signature and structure validated, sanitised display filename, owner from the token only, duplicates refused per owner. Upload transactions are bounded by PostgreSQL's `transaction_timeout` (PostgreSQL 17+), which makes the orphan clean-up safe.
+- [x] `DocumentStorage` interface with `LocalFileStorage` (`app/core/storage.py`): random 128-bit keys, atomic writes via temporary files, no overwrite, key validation before any path is built.
+- [x] Models and migration: `document_sources` (file metadata and processing state) and `document_chunks`, with CHECK constraints for every lifecycle invariant.
+- [x] Extraction (`app/rag/extraction.py`) with page numbers for PDF, paragraphs for DOCX; limits on pages, characters, DOCX size and compression; DOCX XML parsed with Expat handlers that refuse DTDs, entities and external references in any encoding (UTF-16 included); a cooperative time limit; encrypted files refused.
+- [x] Preprocessing (`app/rag/preprocessing.py`) and chunking (`app/rag/chunking.py`): configurable size and overlap, offsets, page ranges, deterministic chunk IDs.
+- [x] Lifecycle `pending` → `processing` → `ready` / `failed` with atomic claims, leases, token-checked completion, retry (`POST /{id}/processing`), and background processing after upload.
+- [x] Content download and chunk listing with ACL checks; deletion removes rows, then the stored file; `scripts/ingestion.py` (`process`, `clean-storage`).
+- [x] Unit, PostgreSQL integration and security tests (concurrency, failures, IDOR, path traversal, hostile files, no content in logs) and mutation checks.
+
+RAG pipeline and deployment foundation (see `docs/architecture/rag-pipeline.md`, `docs/security/rag-pipeline.md`, progress in `docs/rag-implementation-progress.md`):
+
+- [x] Embeddings via Ollama (`app/rag/embeddings.py`): batching, validation, normalisation, retries, model ID with dimensions and prefixes, optional digest pinning. No model loaded at start-up or in health checks.
+- [x] ChromaDB vector store (`app/rag/vector_store.py`): one collection per embedding model, compatibility checks, stable chunk IDs, metadata without text or ACLs, batched `$in` filters.
+- [x] Indexing in the processing lifecycle (migration `9c41d7e2a5b8`): `ready` only after vectors are stored and verified, `embedding_model` and `indexed_at`, automatic retry of temporary failures, re-index after model change, deletion sync, consistency check and repair (`scripts/ingestion.py check-index`).
+- [x] Secure retrieval (`app/services/retrieval.py`): PostgreSQL pre-filter, Chroma hits resolved and re-checked in PostgreSQL, final revalidation with a reloaded principal before generation, `AuthorizedContext` handover. New permission `documents:query`.
+- [x] Generation (`app/rag/llm.py`, Qwen3 via Ollama), prompts with random boundaries and a canary (`app/rag/prompting.py`), injection screening (`app/security/prompt_injection.py`), answer validation and server-side citations (`app/rag/answers.py`), `AnswerService` with a concurrency limit.
+- [x] `POST /api/v1/search` and `POST /api/v1/query`, per-user rate limit, `chroma` and `ollama` readiness checks.
+- [x] Worker (`scripts/worker.py`), Dockerfile (non-root), Compose profiles `app` (migrate, api, worker) and `ollama`, production override, CI workflow (not yet run on GitHub).
+- [x] Security evaluation of the central invariant (`tests/security/test_rag_security.py`), live tests against PostgreSQL, Chroma and Ollama, mutation checks.
 
 Pending:
 
 - [ ] Finalize CLAUDE.md.
 - [ ] Persistent audit log (`audit_events`) and audit API.
 - [ ] Scheduled clean-up of expired refresh tokens.
-- [ ] Application Dockerfile and full Docker Compose deployment (Compose currently runs PostgreSQL only).
+- [ ] Scheduled `scripts/ingestion.py clean-storage` and `check-index` runs; extraction in a killable child process (hard time and memory limits; see `docs/security/document-ingestion.md`).
+- [ ] Shared (cross-process) rate limiting and generation limits.
+- [ ] Evaluation of prompt-injection success rates against the real model; retrieval quality evaluation.
+- [ ] Run the CI workflow on GitHub; TLS reverse proxy and secret management for a real deployment.
 
 Important: Do not assume that planned application features have already been implemented.
 
@@ -543,10 +569,12 @@ Completed milestones (verified with tests before each commit):
 3. FastAPI backend foundation: application factory, health endpoints, request IDs, structured logging, error handling and CORS.
 4. PostgreSQL database infrastructure: SQLAlchemy engine and sessions, Alembic migrations, PostgreSQL readiness check, local PostgreSQL via Docker Compose, safe database exception logging.
 5. Authentication, user management, RBAC and document-level access control.
+6. Document ingestion: secure upload and storage, text extraction, preprocessing, chunking and the processing lifecycle.
+7. RAG backend and deployment foundation: embeddings, ChromaDB, indexing, secure retrieval, generation, citations, search and query API, worker, Docker image and Compose (uncommitted until the developer approves).
 
-Next milestone: to be chosen by the developer (for example document ingestion, the persistent audit log, or the application Docker image). Start it only when the developer explicitly asks, and get approval for any new dependency before installing it.
+Next milestone: to be chosen by the developer (for example the persistent audit log, scheduled maintenance, or retrieval and injection evaluation). Start it only when the developer explicitly asks, and get approval for any new dependency before installing it.
 
-Document ingestion, ChromaDB, embeddings, retrieval and LLM integration must use the existing document access control: filter retrieval with `accessible_document_ids` and re-check retrieved documents with `authorized_subset` before any chunk enters the LLM context. Never store document content without an owner and access rules.
+Retrieval must keep using the existing document access control: filter with `accessible_document_ids`, re-check retrieved documents with `authorized_subset`, and revalidate (`RetrievalService.revalidate`) immediately before any chunk enters the LLM context. Prompts are built only from an `AuthorizedContext`. Never store document content without an owner and access rules; Chroma stores no chunk text.
 
 PostgreSQL is the authoritative source for users, roles, document ownership and permissions. ChromaDB must never be used to make access-control decisions.
 

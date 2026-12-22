@@ -5,11 +5,13 @@ they may do, as implemented today, and the limitations of that design. It
 covers user accounts, sessions, role-based access control (RBAC), document
 access control (ACL) and security events.
 
-Document *content* (upload, text extraction, chunks, embeddings), retrieval
-and generation are **not implemented yet**. Documents currently consist of
-metadata (an owner and a title) and their permissions. The access rules
-below were built so that the retrieval pipeline can reuse them unchanged
-(see [Use by the future retrieval pipeline](#use-by-the-future-retrieval-pipeline)).
+Documents consist of metadata (an owner and a title), their permissions
+and, when uploaded, a file with its extracted text chunks (see
+[document-ingestion.md](document-ingestion.md)). Embeddings, retrieval and
+generation are **not implemented yet**. The access rules below apply
+unchanged to uploaded content, and were built so that the retrieval
+pipeline can reuse them (see
+[Use by the future retrieval pipeline](#use-by-the-future-retrieval-pipeline)).
 
 ## Principles
 
@@ -110,12 +112,13 @@ The permission catalogue (`app/security/permissions.py`, seeded by migration):
 | `roles:manage` | Create, change and delete custom roles |
 | `roles:assign` | Assign and remove roles |
 | `documents:create` | Create documents |
+| `documents:query` | Search and ask questions, over documents the caller can read only (added with the RAG pipeline; see `rag-pipeline.md`) |
 | `documents:manage_any` | Manage the permissions and ownership of any document, **without reading it** |
 | `documents:read_any` | Read any document. **Granted to no role by default** |
 | `audit:read` | Reserved for the future audit-log API; currently unused |
 
 Built-in roles: `admin` (every permission except `documents:read_any`) and
-`user` (`documents:create`). Further roles (for example Manager, Employee,
+`user` (`documents:create`, `documents:query`). Further roles (for example Manager, Employee,
 Viewer) are created as data through `/roles`; no code change is needed.
 
 Rules that prevent privilege escalation:
@@ -227,6 +230,10 @@ titles.
 | `role_deleted` | WARNING | `actor_id`, `role` |
 | `document_created` | INFO | `actor_id`, `document_id` |
 | `document_deleted` | WARNING | `actor_id`, `document_id` |
+| `document_uploaded` | INFO | `actor_id`, `document_id`, `file_format`, `size_bytes` |
+| `document_upload_rejected` | WARNING | `actor_id`, `code` |
+| `document_content_read` | INFO | `actor_id`, `document_id` |
+| `document_processing_requested` | INFO | `actor_id`, `document_id` |
 | `document_access_denied` | WARNING | `actor_id`, `document_id`, `required` (`none` when the caller has no access at all) |
 | `document_access_granted` | WARNING | `actor_id`, `document_id`, `access_level`, `grantee_user_id` or `grantee_role` |
 | `document_access_revoked` | WARNING | `actor_id`, `document_id`, `grantee_user_id` or `grantee_role` |
@@ -274,6 +281,7 @@ These are accepted for now and should be revisited before production use.
    password"), multi-factor authentication, and administrator-initiated
    password resets. A user who forgets their password currently needs an
    operator with database access.
-10. **Document content does not exist yet.** The rules are tested on
-    document metadata only; retrieval must call the functions described
-    above, and its own tests must cover cross-user leakage.
+10. **Retrieval does not exist yet.** The rules are tested on document
+    metadata, uploaded files and their chunks; retrieval must call the
+    functions described above, and its own tests must cover cross-user
+    leakage.
