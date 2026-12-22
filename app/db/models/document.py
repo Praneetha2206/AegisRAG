@@ -9,19 +9,22 @@ four ordered levels (``app.security.permissions.AccessLevel``):
 A higher level includes the lower ones; ``admin`` also allows managing the
 document's permissions.
 
-This milestone stores document metadata only. Uploaded content, chunks and
-embeddings arrive with the ingestion pipeline, and will reference
-``documents.id``; retrieval filters by the IDs that
-``app.services.document_access`` allows, and PostgreSQL stays the
-authority for every access decision.
+A document may have an uploaded file and its chunks
+(``app.db.models.ingestion``), which reference ``documents.id``. Retrieval
+filters by the IDs that ``app.services.document_access`` allows, and
+PostgreSQL stays the authority for every access decision.
 """
 
 import uuid
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, SmallInteger, String, text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from app.db.models.ingestion import DocumentSource
 
 
 class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -34,6 +37,13 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("users.id", ondelete="RESTRICT"), index=True
     )
     title: Mapped[str] = mapped_column(String(255))
+
+    # The uploaded file, if any. Read-only here (written by the ingestion
+    # service) and loaded together with documents, so listings need no
+    # extra query per document. The database deletes it with the document.
+    source: Mapped["DocumentSource | None"] = relationship(
+        lazy="selectin", viewonly=True, uselist=False
+    )
 
     def __repr__(self) -> str:
         # Never include the title: it may be sensitive.

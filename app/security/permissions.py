@@ -23,6 +23,7 @@ class Permission(StrEnum):
     DOCUMENTS_CREATE = "documents:create"
     DOCUMENTS_READ_ANY = "documents:read_any"
     DOCUMENTS_MANAGE_ANY = "documents:manage_any"
+    DOCUMENTS_QUERY = "documents:query"
     AUDIT_READ = "audit:read"
 
 
@@ -36,6 +37,9 @@ PERMISSION_DESCRIPTIONS: dict[Permission, str] = {
     Permission.DOCUMENTS_READ_ANY: "Read the content of every document. Not granted by default.",
     Permission.DOCUMENTS_MANAGE_ANY: (
         "Manage permissions and ownership of every document, without content access."
+    ),
+    Permission.DOCUMENTS_QUERY: (
+        "Search and ask questions across the documents one may read (never others)."
     ),
     Permission.AUDIT_READ: "Read security audit events (reserved for a later milestone).",
 }
@@ -53,7 +57,7 @@ class SystemRole(StrEnum):
 # (documents:read_any is deliberately excluded).
 SYSTEM_ROLE_PERMISSIONS: dict[SystemRole, frozenset[Permission]] = {
     SystemRole.ADMIN: frozenset(Permission) - {Permission.DOCUMENTS_READ_ANY},
-    SystemRole.USER: frozenset({Permission.DOCUMENTS_CREATE}),
+    SystemRole.USER: frozenset({Permission.DOCUMENTS_CREATE, Permission.DOCUMENTS_QUERY}),
 }
 
 # The role every new account receives.

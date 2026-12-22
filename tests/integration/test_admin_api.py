@@ -229,7 +229,8 @@ async def test_role_assigner_cannot_promote_themselves(
 async def test_assigner_cannot_hand_out_stronger_roles(
     auth_client: httpx.AsyncClient, accounts: Accounts
 ) -> None:
-    accounts.role("assigner", "roles:assign", "documents:create")
+    # Holds everything the "user" role holds, so the target ceiling allows it.
+    accounts.role("assigner", "roles:assign", "documents:create", "documents:query")
     _, assigner = accounts.create("assigner", "assigner")
     accomplice_id, accomplice = accounts.create("accomplice")
 
@@ -298,7 +299,7 @@ async def test_nobody_can_grant_reading_all_documents_by_default(
 async def test_user_manager_cannot_manage_administrators(
     auth_client: httpx.AsyncClient, accounts: Accounts, admin: tuple[uuid.UUID, dict[str, str]]
 ) -> None:
-    accounts.role("user_manager", "users:read", "users:manage", "roles:assign", "documents:create")
+    accounts.role("user_manager", "users:read", "users:manage", "roles:assign", "documents:create", "documents:query")
     _, manager = accounts.create("manager", "user_manager")
     alice_id, _ = accounts.create("alice")
 
@@ -428,7 +429,7 @@ async def test_catalogue_and_roles(
     assert [p["code"] for p in permissions] == sorted(p.value for p in Permission)
     assert roles["admin"]["is_system"] and roles["admin"]["member_count"] == 1
     assert roles["admin"]["permissions"] == ALL_ADMIN_PERMISSIONS
-    assert roles["user"]["permissions"] == ["documents:create"]
+    assert roles["user"]["permissions"] == ["documents:create", "documents:query"]
 
 
 async def test_create_update_delete_role(

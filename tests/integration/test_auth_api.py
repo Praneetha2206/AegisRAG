@@ -96,7 +96,7 @@ async def test_register_login_me(client: httpx.AsyncClient, app_database: Databa
     assert me.status_code == 200
     profile = me.json()
     assert profile["email"] == EMAIL and profile["display_name"] == "Alice"
-    assert profile["roles"] == ["user"] and profile["permissions"] == ["documents:create"]
+    assert profile["roles"] == ["user"] and profile["permissions"] == ["documents:create", "documents:query"]
     assert set(profile) == {"id", "email", "display_name", "roles", "permissions", "created_at"}
 
     user = user_row(app_database)

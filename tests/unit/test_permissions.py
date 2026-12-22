@@ -34,8 +34,9 @@ def test_admin_does_not_read_document_content_by_default() -> None:
     assert admin == frozenset(Permission) - {Permission.DOCUMENTS_READ_ANY}
 
 
-def test_standard_users_only_create_documents() -> None:
-    assert SYSTEM_ROLE_PERMISSIONS[SystemRole.USER] == {Permission.DOCUMENTS_CREATE}
+def test_standard_users_only_create_and_query_documents() -> None:
+    # documents:query only searches documents the user may already read.
+    assert SYSTEM_ROLE_PERMISSIONS[SystemRole.USER] == {Permission.DOCUMENTS_CREATE, Permission.DOCUMENTS_QUERY}
 
 
 def test_no_role_reads_all_documents_by_default() -> None:
