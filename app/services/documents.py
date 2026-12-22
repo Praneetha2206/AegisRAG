@@ -25,9 +25,9 @@ from datetime import datetime
 
 from sqlalchemy import ColumnElement, delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, attributes
 
-from app.db.models import Document, DocumentPermission, Role, User, UserRole
+from app.db.models import Document, DocumentPermission, DocumentSource, Role, User, UserRole
 from app.security.permissions import AccessLevel, Permission
 from app.security.principal import AccountStatus, Principal
 from app.services.document_access import (
@@ -92,6 +92,8 @@ def create_document(session: Session, actor: Principal, *, title: str) -> Docume
         document = Document(owner_id=actor.user_id, title=title)
         session.add(document)
         session.flush()
+        # Created without a file; known without loading it.
+        attributes.set_committed_value(document, "source", None)
     security_log.info(
         "document_created", extra={"actor_id": str(actor.user_id), "document_id": str(document.id)}
     )
@@ -135,13 +137,24 @@ def update_document(
     return _view(access)
 
 
-def delete_document(session: Session, actor: Principal, document_id: uuid.UUID) -> None:
+def delete_document(session: Session, actor: Principal, document_id: uuid.UUID) -> str | None:
+    """Delete a document with its grants, uploaded-file record and chunks.
+
+    Returns the storage key of its uploaded file, if it had one, for the
+    caller to remove from storage *after* this commit: a file without a
+    database row is harmless (an orphan, removed by maintenance), whereas a
+    row pointing at a deleted file is not.
+    """
     with session.begin():
         access = require_level(session, actor, document_id, AccessLevel.DELETE, for_update=True)
+        storage_key = session.scalar(
+            select(DocumentSource.storage_key).where(DocumentSource.document_id == document_id)
+        )
         session.delete(access.document)
     security_log.warning(
         "document_deleted", extra={"actor_id": str(actor.user_id), "document_id": str(document_id)}
     )
+    return storage_key
 
 
 # --- Permissions (ACL) ---------------------------------------------------------------------

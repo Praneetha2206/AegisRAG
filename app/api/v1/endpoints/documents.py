@@ -2,23 +2,41 @@
 
 Every decision is made by ``app.services.document_access`` from PostgreSQL:
 404 when the caller has no access (indistinguishable from a missing
-document), 403 when the access level is too low.
+document), 403 when the access level is too low. Uploads, processing,
+content and chunks are handled by ``app.services.ingestion``.
 """
 
 import uuid
-from typing import Annotated
+from collections.abc import Iterator
+from typing import Annotated, BinaryIO
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Path, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
+from starlette.datastructures import UploadFile
 
-from app.api.deps import CurrentPrincipal, DbSession, require_permissions
+from app.api.deps import (
+    CurrentPrincipal,
+    DbSession,
+    Ingestion,
+    limit_upload_size,
+    require_permissions,
+)
+from app.core.errors import ApiError
+from app.db.models import DocumentSource
+from app.rag.formats import MEDIA_TYPES
 from app.schemas.documents import (
     AclResponse,
+    ChunkPageResponse,
+    ChunkResponse,
     DocumentCreateRequest,
     DocumentPageResponse,
     DocumentResponse,
     DocumentUpdateRequest,
     GrantRequest,
     GrantResponse,
+    IngestionResponse,
     OwnershipTransferRequest,
     level_from_name,
     level_name,
@@ -28,6 +46,7 @@ from app.security.permissions import Permission
 from app.security.principal import Principal
 from app.services import documents as document_service
 from app.services.documents import DocumentView
+from app.services.ingestion import ERROR_MESSAGES
 
 router = APIRouter()
 
@@ -40,6 +59,28 @@ RoleNamePath = Annotated[str, Path(max_length=50)]
 NO_CONTENT = status.HTTP_204_NO_CONTENT
 
 
+def ingestion_response(source: DocumentSource | None) -> IngestionResponse | None:
+    if source is None:
+        return None
+    return IngestionResponse(
+        status=source.status.value,
+        file_format=source.file_format.value,
+        media_type=MEDIA_TYPES[source.file_format],
+        original_filename=source.original_filename,
+        size_bytes=source.size_bytes,
+        content_sha256=source.content_sha256,
+        attempts=source.attempts,
+        error_code=None if source.error_code is None else source.error_code.value,
+        error_message=None if source.error_code is None else ERROR_MESSAGES[source.error_code],
+        page_count=source.page_count,
+        character_count=source.character_count,
+        chunk_count=source.chunk_count,
+        uploaded_at=source.created_at,
+        processed_at=source.processed_at,
+        indexed_at=source.indexed_at,
+    )
+
+
 def to_response(view: DocumentView) -> DocumentResponse:
     return DocumentResponse(
         id=view.document.id,
@@ -49,7 +90,35 @@ def to_response(view: DocumentView) -> DocumentResponse:
         can_manage=view.can_manage,
         created_at=view.document.created_at,
         updated_at=view.document.updated_at,
+        ingestion=ingestion_response(view.document.source),
     )
+
+
+def schedule_processing(
+    request: Request, background: BackgroundTasks, ingestion: Ingestion, document_id: uuid.UUID
+) -> None:
+    """Process after the response is sent, unless a separate worker does it."""
+    if request.app.state.settings.ingestion_auto_process:
+        background.add_task(ingestion.process, request.app.state.database, document_id)
+
+
+UPLOAD_FIELDS = frozenset({"file", "title"})
+
+UPLOAD_REQUEST_BODY = {
+    "required": True,
+    "content": {
+        "multipart/form-data": {
+            "schema": {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                    "file": {"type": "string", "format": "binary", "description": "PDF, DOCX or TXT"},
+                    "title": {"type": "string", "maxLength": 255, "description": "Defaults to the filename"},
+                },
+            }
+        }
+    },
+}
 
 
 # --- Documents -----------------------------------------------------------------------------
@@ -68,6 +137,57 @@ def create_document(
     session: DbSession,
 ) -> DocumentResponse:
     return to_response(document_service.create_document(session, actor, title=body.title))
+
+
+@router.post(
+    "/upload",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Upload a PDF, DOCX or TXT file as a new document (you become its owner)",
+    responses={
+        **ERRORS,
+        409: {"model": ErrorResponse, "description": "You already uploaded this file."},
+        413: {"model": ErrorResponse},
+        415: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
+    openapi_extra={"requestBody": UPLOAD_REQUEST_BODY},
+)
+async def upload_document(
+    request: Request,
+    background: BackgroundTasks,
+    # Order matters: authenticate first, then check the size, then read.
+    actor: Annotated[Principal, Depends(require_permissions(Permission.DOCUMENTS_CREATE))],
+    limited: Annotated[Request, Depends(limit_upload_size)],
+    session: DbSession,
+    ingestion: Ingestion,
+) -> DocumentResponse:
+    # Parsed here, after the dependencies, so that unauthenticated or
+    # oversized requests are refused before their body is read, and from the
+    # size-limited request. Starlette deletes its temporary upload files when
+    # the block ends, or when parsing fails.
+    async with limited.form(max_files=1, max_fields=1) as form:
+        unexpected = set(form.keys()) - UPLOAD_FIELDS
+        if unexpected:
+            # Owner, permissions and anything else are never taken from the request.
+            raise ApiError(422, "Only the 'file' and 'title' fields are accepted.", code="unexpected_field")
+        upload = form.get("file")
+        title = form.get("title")
+        if not isinstance(upload, UploadFile):
+            raise ApiError(422, "A file is required in the 'file' field.", code="file_required")
+        if title is not None and not isinstance(title, str):
+            raise ApiError(422, "The title must be text.", code="invalid_title")
+        view = await run_in_threadpool(
+            ingestion.upload,
+            session,
+            actor,
+            upload.file,
+            filename=upload.filename,
+            media_type=upload.content_type,
+            title=title,
+        )
+    schedule_processing(request, background, ingestion, view.document.id)
+    return to_response(view)
 
 
 @router.get(
@@ -105,9 +225,104 @@ def update_document(
 @router.delete(
     "/{document_id}", status_code=NO_CONTENT, summary="Delete a document (delete)", responses=ERRORS
 )
-def delete_document(document_id: uuid.UUID, actor: CurrentPrincipal, session: DbSession) -> Response:
-    document_service.delete_document(session, actor, document_id)
+def delete_document(
+    document_id: uuid.UUID, actor: CurrentPrincipal, session: DbSession, ingestion: Ingestion
+) -> Response:
+    ingestion.delete_document(session, actor, document_id)
     return Response(status_code=NO_CONTENT)
+
+
+# --- Uploaded content ----------------------------------------------------------------------
+
+
+def _iterate(stream: BinaryIO) -> Iterator[bytes]:
+    with stream:
+        while block := stream.read(64 * 1024):
+            yield block
+
+
+def _content_disposition(filename: str) -> str:
+    fallback = "".join(ch if ch.isascii() and ch.isprintable() and ch not in '"\\' else "_" for ch in filename)
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
+
+@router.get(
+    "/{document_id}/content",
+    summary="Download the uploaded file (read)",
+    response_class=StreamingResponse,
+    responses={**ERRORS, 200: {"content": {"application/octet-stream": {}}}},
+)
+def download_content(
+    document_id: uuid.UUID, actor: CurrentPrincipal, session: DbSession, ingestion: Ingestion
+) -> StreamingResponse:
+    content = ingestion.open_content(session, actor, document_id)
+    return StreamingResponse(
+        _iterate(content.stream),
+        media_type=content.media_type,
+        headers={
+            "Content-Length": str(content.size_bytes),
+            # Always a download, never rendered by the browser in our origin.
+            "Content-Disposition": _content_disposition(content.filename),
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get(
+    "/{document_id}/chunks",
+    response_model=ChunkPageResponse,
+    summary="Text chunks of a processed document, in order (read)",
+    responses={**ERRORS, 409: {"model": ErrorResponse}},
+)
+def list_chunks(
+    document_id: uuid.UUID,
+    actor: CurrentPrincipal,
+    session: DbSession,
+    ingestion: Ingestion,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+) -> ChunkPageResponse:
+    page = ingestion.list_chunks(session, actor, document_id, limit=limit, offset=offset)
+    return ChunkPageResponse(
+        items=[
+            ChunkResponse(
+                id=chunk.id,
+                chunk_index=chunk.chunk_index,
+                text=chunk.text,
+                char_start=chunk.char_start,
+                char_end=chunk.char_end,
+                page_start=chunk.page_start,
+                page_end=chunk.page_end,
+                content_sha256=chunk.content_sha256,
+            )
+            for chunk in page.items
+        ],
+        total=page.total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/{document_id}/processing",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Retry processing of a failed document (write)",
+    responses={**ERRORS, 409: {"model": ErrorResponse}},
+)
+def retry_processing(
+    document_id: uuid.UUID,
+    request: Request,
+    background: BackgroundTasks,
+    actor: CurrentPrincipal,
+    session: DbSession,
+    ingestion: Ingestion,
+) -> DocumentResponse:
+    view = ingestion.request_processing(session, actor, document_id)
+    schedule_processing(request, background, ingestion, document_id)
+    return to_response(view)
 
 
 # --- Permissions -----------------------------------------------------------------------------

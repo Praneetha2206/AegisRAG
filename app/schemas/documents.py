@@ -1,7 +1,8 @@
 """Schemas for documents and their permissions.
 
 Access levels appear in the API by name (``read``, ``write``, ``delete``,
-``admin``) rather than as numbers.
+``admin``) rather than as numbers. Uploaded-file details (``ingestion``)
+never include the storage key or any filesystem path.
 """
 
 import uuid
@@ -33,6 +34,32 @@ class DocumentUpdateRequest(StrictRequest):
     title: Title
 
 
+IngestionStatusName = Literal["pending", "processing", "ready", "failed"]
+FileFormatName = Literal["pdf", "docx", "txt"]
+
+
+class IngestionResponse(BaseModel):
+    """The uploaded file of a document and its processing state."""
+
+    status: IngestionStatusName
+    file_format: FileFormatName
+    media_type: str
+    original_filename: str
+    size_bytes: int
+    content_sha256: str
+    attempts: int
+    error_code: str | None
+    error_message: str | None
+    page_count: int | None
+    character_count: int | None
+    chunk_count: int | None
+    uploaded_at: datetime
+    processed_at: datetime | None
+    # When the chunks were stored in the vector store (searchable); null
+    # when not indexed, for example without a configured vector store.
+    indexed_at: datetime | None
+
+
 class DocumentResponse(BaseModel):
     id: uuid.UUID
     title: str
@@ -41,6 +68,26 @@ class DocumentResponse(BaseModel):
     can_manage: bool
     created_at: datetime
     updated_at: datetime
+    # None for documents created without a file.
+    ingestion: IngestionResponse | None = None
+
+
+class ChunkResponse(BaseModel):
+    id: uuid.UUID
+    chunk_index: int
+    text: str
+    char_start: int
+    char_end: int
+    page_start: int | None
+    page_end: int | None
+    content_sha256: str
+
+
+class ChunkPageResponse(BaseModel):
+    items: list[ChunkResponse]
+    total: int
+    limit: int
+    offset: int
 
 
 class DocumentPageResponse(BaseModel):

@@ -19,8 +19,11 @@ from app.services.exceptions import (
     ConflictError,
     InvalidRequestError,
     NotFoundError,
+    PayloadTooLargeError,
     PermissionDeniedError,
     ServiceError,
+    ServiceUnavailableError,
+    UnsupportedMediaTypeError,
 )
 
 STATUS_BY_CATEGORY: tuple[tuple[type[ServiceError], int], ...] = (
@@ -28,6 +31,9 @@ STATUS_BY_CATEGORY: tuple[tuple[type[ServiceError], int], ...] = (
     (PermissionDeniedError, 403),
     (NotFoundError, 404),
     (ConflictError, 409),
+    (PayloadTooLargeError, 413),
+    (UnsupportedMediaTypeError, 415),
+    (ServiceUnavailableError, 503),
 )
 
 security_log = logging.getLogger("aegisrag.security")

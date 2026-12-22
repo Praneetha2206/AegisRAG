@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
+from starlette.types import Message
 
 from app.core.errors import ApiError
 from app.db.session import Database
@@ -15,6 +16,7 @@ from app.security.principal import Principal
 from app.security.rate_limit import SlidingWindowRateLimiter
 from app.security.tokens import AccessTokenClaims, ExpiredTokenError, TokenError
 from app.services.auth import AuthService
+from app.services.ingestion import IngestionService
 
 security_log = logging.getLogger("aegisrag.security")
 
@@ -145,11 +147,97 @@ def require_permissions(*required: Permission) -> Callable[..., Principal]:
     return check
 
 
+# --- Document ingestion ---------------------------------------------------------
+
+# Room for the multipart framing and the title field around the file.
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
+
+
+def get_ingestion_service(request: Request) -> IngestionService:
+    return request.app.state.ingestion
+
+
+Ingestion = Annotated[IngestionService, Depends(get_ingestion_service)]
+
+
+def limit_upload_size(request: Request, ingestion: Ingestion) -> Request:
+    """The upload request, with its body size limited. Read the form from
+    the returned request, never from the original one.
+
+    Two layers:
+
+    1. A declared ``Content-Length`` over the limit is refused before any of
+       the body is read (Uvicorn never delivers more than the declared
+       length).
+    2. Every body byte is counted as it is received, with or without a
+       declared length (chunked transfer encoding), and receiving stops with
+       413 as soon as the limit is passed. At most ``limit`` bytes are ever
+       read; Starlette deletes the temporary files of a form it could not
+       finish.
+
+    The file size itself is checked again, exactly, during validation.
+    """
+    limit = ingestion.max_upload_bytes + MULTIPART_OVERHEAD_BYTES
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            length = int(declared)
+        except ValueError:
+            raise ApiError(400, "Invalid Content-Length header.", code="invalid_content_length") from None
+        if length < 0:
+            raise ApiError(400, "Invalid Content-Length header.", code="invalid_content_length")
+        if length > limit:
+            raise _upload_too_large(request)
+
+    received = 0
+    upstream = request.receive
+
+    async def receive_with_limit() -> Message:
+        nonlocal received
+        message = await upstream()
+        if message["type"] == "http.request":
+            received += len(message.get("body", b""))
+            if received > limit:
+                raise _upload_too_large(request)
+        return message
+
+    return Request(request.scope, receive_with_limit)
+
+
+def _upload_too_large(request: Request) -> ApiError:
+    actor_id = getattr(request.state, "actor_id", None)
+    security_log.warning(
+        "document_upload_rejected",
+        extra={"actor_id": None if actor_id is None else str(actor_id), "code": "file_too_large"},
+    )
+    return ApiError(413, "The file exceeds the upload size limit.", code="file_too_large")
+
+
 # --- Rate limiting ----------------------------------------------------------------
 
 
 def get_auth_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
     return request.app.state.auth_rate_limiter
+
+
+def get_query_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
+    return request.app.state.query_rate_limiter
+
+
+def query_rate_limited(
+    principal: CurrentPrincipal,
+    limiter: Annotated[SlidingWindowRateLimiter, Depends(get_query_rate_limiter)],
+) -> None:
+    """Search and questions per user (embedding and generation are costly)."""
+    result = limiter.hit(f"query:{principal.user_id}")
+    if not result.allowed:
+        security_log.warning("rate_limit_exceeded", extra={"scope": "query", "actor_id": str(principal.user_id)})
+        raise ApiError(
+            429,
+            "Too many requests. Try again later.",
+            code="rate_limited",
+            headers={"Retry-After": str(result.retry_after_seconds)},
+        )
 
 
 def rate_limited(scope: str) -> Callable[..., None]:
