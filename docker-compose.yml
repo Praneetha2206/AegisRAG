@@ -1,16 +1,25 @@
-# Local development services for AegisRAG.
-#
-# Currently only PostgreSQL, for local development and integration tests.
-# The application itself still runs from the Python virtual environment; its
-# container setup belongs to the deployment milestone.
+# AegisRAG services.
 #
 # Values come from the .env file next to this file (copy .env.example). No
-# credentials are defined here; startup fails if POSTGRES_PASSWORD is unset.
+# credentials are defined here: startup fails if POSTGRES_PASSWORD or
+# AEGIS_JWT_SECRET_KEY is unset.
 #
-#   docker compose up -d postgres     start
+# Development (the application runs from the virtual environment):
+#
+#   docker compose up -d postgres chroma chroma-test
 #   docker compose ps                 status (wait for "healthy")
-#   docker compose down               stop (data is kept in the volume)
-
+#   docker compose down               stop (data is kept in the volumes)
+#
+# The containerised application (profile "app"): migrations, API, worker.
+# Ollama runs on the host by default (AEGIS_CONTAINER_OLLAMA_URL); the
+# "ollama" profile runs it in a container instead.
+#
+#   docker compose --profile app up -d --build
+#   docker compose --profile app --profile ollama up -d --build
+#
+# Production adds docker-compose.prod.yml (no database or vector-store ports,
+# no test services): see README, "Deployment".
+#
 services:
   postgres:
     image: postgres:18-alpine
@@ -34,5 +43,149 @@ services:
       timeout: 3s
       retries: 10
 
+  # Vector store for development (persistent). Chroma 1.x has no
+  # authentication: the port is bound to localhost only.
+  chroma:
+    image: chromadb/chroma:1.5.9
+    restart: unless-stopped
+    environment:
+      ANONYMIZED_TELEMETRY: "false"
+    ports:
+      - "127.0.0.1:${CHROMA_PORT:-8010}:8000"
+    volumes:
+      - chroma-data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    healthcheck:
+      # The image has no curl or wget; bash's /dev/tcp checks the port.
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Vector store for the integration tests only (profile "dev"): data in
+  # memory, gone on restart. Tests use AEGIS_TEST_CHROMA_URL=http://127.0.0.1:8011.
+  chroma-test:
+    image: chromadb/chroma:1.5.9
+    restart: unless-stopped
+    environment:
+      ANONYMIZED_TELEMETRY: "false"
+    ports:
+      - "127.0.0.1:${CHROMA_TEST_PORT:-8011}:8000"
+    tmpfs:
+      - /data
+
+    profiles: ["dev"]
+
+  # --- Application (profile "app") -----------------------------------------
+
+  # Applies database migrations, then exits. The API and the worker start
+  # only after it succeeded. Migrations never run inside the API.
+  migrate:
+    profiles: ["app"]
+    build: .
+    image: aegisrag:local
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    environment: &app-environment
+      AEGIS_ENVIRONMENT: ${AEGIS_CONTAINER_ENVIRONMENT:-production}
+      AEGIS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegisrag}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-aegisrag}
+      AEGIS_JWT_SECRET_KEY: ${AEGIS_JWT_SECRET_KEY:?Set AEGIS_JWT_SECRET_KEY in .env}
+      AEGIS_CORS_ALLOWED_ORIGINS: ${AEGIS_CONTAINER_CORS_ALLOWED_ORIGINS:-[]}
+      AEGIS_CHROMA_URL: http://chroma:8000
+      AEGIS_OLLAMA_BASE_URL: ${AEGIS_CONTAINER_OLLAMA_URL:-http://host.docker.internal:11434}
+      AEGIS_EMBEDDING_MODEL: ${AEGIS_EMBEDDING_MODEL:-nomic-embed-text}
+      AEGIS_LLM_MODEL: ${AEGIS_LLM_MODEL:-qwen3:4b}
+      # Processing happens in the worker, never in the API process.
+      AEGIS_INGESTION_AUTO_PROCESS: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    profiles: ["app"]
+    image: aegisrag:local
+    restart: unless-stopped
+    environment: *app-environment
+    ports:
+      # Localhost only: put a TLS-terminating reverse proxy in front.
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    volumes:
+      - uploads-data:/app/data/uploads
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      chroma:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 1G
+
+  worker:
+    profiles: ["app"]
+    image: aegisrag:local
+    command: ["python", "-m", "scripts.worker"]
+    restart: unless-stopped
+    environment: *app-environment
+    volumes:
+      - uploads-data:/app/data/uploads
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      chroma:
+        condition: service_healthy
+    # The worker has no health endpoint; Docker restarts it if it exits.
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    # Gives the worker time to finish the current document on shutdown.
+    stop_grace_period: 2m
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2G
+
+  # Ollama in a container (profile "ollama"); set
+  # AEGIS_CONTAINER_OLLAMA_URL=http://ollama:11434 and pull the models once:
+  #   docker compose exec ollama ollama pull nomic-embed-text
+  #   docker compose exec ollama ollama pull qwen3:4b
+  # CPU only as written; GPU access needs the host's container GPU support.
+  ollama:
+    profiles: ["ollama"]
+    # Same version as the Ollama the project was tested with (0.40.24).
+    image: ollama/ollama:0.40.24
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+
 volumes:
   postgres-data:
+  chroma-data:
+  uploads-data:
+  ollama-models:

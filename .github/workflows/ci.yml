@@ -1,0 +1,72 @@
+# Tests, migrations and the image build on every push and pull request.
+# PostgreSQL and Chroma run as service containers; the Ollama tests are
+# skipped (no model in CI). No secrets are used: the passwords below exist
+# only inside the CI job.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: aegisrag
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: aegisrag_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U aegisrag -d aegisrag_test"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      chroma:
+        image: chromadb/chroma:1.5.9
+        env:
+          ANONYMIZED_TELEMETRY: "false"
+        ports: ["8011:8000"]
+    env:
+      AEGIS_TEST_DATABASE_URL: postgresql+psycopg://aegisrag:ci-only-password@127.0.0.1:5432/aegisrag_test
+      AEGIS_TEST_CHROMA_URL: http://127.0.0.1:8011
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pip check
+      - name: Wait for Chroma
+        run: |
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8011/api/v2/heartbeat && exit 0; sleep 2; done; exit 1
+      - name: Migrations (upgrade, drift, downgrade, upgrade)
+        env:
+          AEGIS_DATABASE_URL: ${{ env.AEGIS_TEST_DATABASE_URL }}
+        run: |
+          alembic upgrade head
+          alembic check
+          alembic downgrade base
+          alembic upgrade head
+      - run: python -m pytest -q -W error::Warning
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t aegisrag:ci .
+      - name: Compose files are valid
+        env:
+          POSTGRES_PASSWORD: ci-only-password
+          AEGIS_JWT_SECRET_KEY: ci-only-secret-not-used-anywhere-else-0000
+        run: |
+          docker compose --profile app config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app config --quiet

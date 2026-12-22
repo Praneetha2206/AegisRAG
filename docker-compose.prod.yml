@@ -1,0 +1,31 @@
+# Production overrides, used together with docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app up -d
+#
+# PostgreSQL and Chroma are reachable only from the other containers (Chroma
+# has no authentication of its own). The API stays on localhost for a
+# TLS-terminating reverse proxy on the same host. Back up the postgres-data,
+# chroma-data and uploads-data volumes together.
+
+services:
+  postgres:
+    ports: !reset []
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  chroma:
+    ports: !reset []
+
+  migrate:
+    environment:
+      AEGIS_ENVIRONMENT: production
+
+  api:
+    environment:
+      AEGIS_ENVIRONMENT: production
+
+  worker:
+    environment:
+      AEGIS_ENVIRONMENT: production

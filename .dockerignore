@@ -1,0 +1,9 @@
+# Only what the image needs: requirements, application, migrations, scripts.
+*
+!requirements.txt
+!alembic.ini
+!app/
+!migrations/
+!scripts/
+**/__pycache__
+**/*.py[cod]
