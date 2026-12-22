@@ -1,6 +1,5 @@
 # Development and test dependencies (never installed in production images).
 -r requirements.txt
 
-# Testing
+# Testing (httpx, used by the API tests, is a runtime dependency)
 pytest==9.2.0
-httpx==0.29.0

@@ -20,4 +20,6 @@ addopts = [
 ]
 markers = [
     "postgres: needs the PostgreSQL test database (AEGIS_TEST_DATABASE_URL)",
+    "chroma: needs the test ChromaDB server (AEGIS_TEST_CHROMA_URL)",
+    "ollama: needs an Ollama server with the configured models (AEGIS_TEST_OLLAMA_URL)",
 ]

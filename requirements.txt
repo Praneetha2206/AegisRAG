@@ -26,3 +26,18 @@ alembic==1.20.1
 # HS256 needs no extra cryptography package).
 argon2-cffi==25.1.0
 PyJWT==2.15.1
+
+# Document ingestion.
+# pypdf: PDF parsing and text extraction (pure Python). Installed without
+# its "crypto" extra on purpose: encrypted PDFs are refused, never decrypted.
+# python-multipart: multipart/form-data parsing for file uploads, required by
+# Starlette's request.form(). DOCX is parsed with the standard library
+# (zipfile, xml.etree) to avoid python-docx and its compiled lxml dependency.
+pypdf==7.4.2
+python-multipart==0.0.37
+
+# RAG: HTTP client for Ollama (embeddings, generation) and the ChromaDB
+# server's REST API (pure Python). The official chromadb client and
+# sentence-transformers need compiled packages that Windows Smart App
+# Control blocks; see docs/architecture/rag-pipeline.md.
+httpx==0.29.0
