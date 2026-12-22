@@ -46,6 +46,24 @@ class ConflictError(ServiceError):
     code = "conflict"
 
 
+class PayloadTooLargeError(ServiceError):
+    """The submitted content exceeds a size limit (HTTP 413)."""
+
+    code = "payload_too_large"
+
+
+class UnsupportedMediaTypeError(ServiceError):
+    """The submitted content is of a type that is not accepted (HTTP 415)."""
+
+    code = "unsupported_media_type"
+
+
+class ServiceUnavailableError(ServiceError):
+    """A dependency such as file storage is unavailable (HTTP 503)."""
+
+    code = "service_unavailable"
+
+
 class EmailAlreadyRegisteredError(ConflictError):
     code = "email_taken"
 
